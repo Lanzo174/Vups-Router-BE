@@ -377,6 +377,36 @@ test("4.6 the worker runs at most the per-user cap of one user's tasks at once, 
   }, { tickMs: 1 });
 });
 
+test("4.6a a consecutive message starts as soon as an occupied worker slot is released", async () => {
+  const cookie = await newUser();
+  process.env.TASK_WORKER_CONCURRENCY = "1";
+  process.env.TASK_USER_CONCURRENCY = "2";
+  fakeProvider.state.set({ chatDelayMs: 500, chatResponseText: "Queued work answered." });
+  const first = await submit(cookie, "Occupy the only worker slot.");
+  const second = await submit(cookie, "Run immediately after the first task.");
+  try {
+    await withScheduler(async () => {
+      await waitForState(cookie, first, ["planning", "running"], 8000);
+      const queued = await taskOf(cookie, second);
+      assert.equal(queued.state, "queued", JSON.stringify(queued));
+
+      await waitForState(cookie, first, "completed", 12000);
+      const releasedAt = Date.now();
+      const started = await waitForState(cookie, second, ["planning", "running"], 800);
+      assert.ok(
+        Date.now() - releasedAt < 800,
+        `the second task did not start after capacity was released: ${JSON.stringify(started)}`
+      );
+      await waitForState(cookie, second, "completed", 12000);
+    }, { tickMs: 2000 });
+  } finally {
+    await removeTasks([first, second]);
+    fakeProvider.state.reset();
+    delete process.env.TASK_WORKER_CONCURRENCY;
+    delete process.env.TASK_USER_CONCURRENCY;
+  }
+});
+
 test("4.7 queued tasks reach independent outcomes: one model failure does not poison its neighbours", async () => {
   const cookie = await newUser();
   await withScheduler(async () => {

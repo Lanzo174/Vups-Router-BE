@@ -113,6 +113,18 @@ export function workerId() {
 
 const workerLabel = workerInstanceLabel();
 
+function wakeAfterTaskSettles() {
+  // A task can finish between scheduler ticks. Removing it from inFlight is
+  // the capacity hand-off; waiting for the next interval makes a queued task
+  // look stuck and adds avoidable latency. Keep this asynchronous so the
+  // promise finalizer never re-enters a claim pass while the current execution
+  // is still unwinding.
+  if (timer === null || shuttingDown) return;
+  setImmediate(() => {
+    if (!shuttingDown) tick().catch(() => {});
+  });
+}
+
 // Recovery lives with the store, but a restart is the worker's concern, so the
 // boot path reaches it through the module that owns the lifecycle.
 export { reconcileInterruptedTasks };
@@ -244,7 +256,10 @@ async function tick() {
             console.error(`[task-worker] ${task.taskId}: ${error?.message || error}`);
           }
         })
-        .finally(() => inFlight.delete(task.taskId));
+        .finally(() => {
+          inFlight.delete(task.taskId);
+          wakeAfterTaskSettles();
+        });
     }
   } finally {
     claiming = false;
