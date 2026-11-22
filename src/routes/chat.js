@@ -3571,6 +3571,10 @@ async function runChatTurn(req, res, next) {
       });
     }
     clearInterval(heartbeatTimer);
+    // The answer has been persisted and the turn is no longer live. Release
+    // the in-process badge before ending the response so a sidebar read that
+    // follows the saved message cannot observe a stale `running` turn.
+    res.locals.chatTurn?.release();
     if (!res.writableEnded) res.end();
   } catch (error) {
     if (res.headersSent) {

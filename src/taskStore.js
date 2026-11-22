@@ -33,6 +33,11 @@ import {
 // row it has read, so a scheduler that loses the race moves on to the next
 // candidate within the same pass instead of waiting for the next tick.
 const CLAIM_SCAN = 8;
+// Reconciliation is intentionally idempotent. A scheduler pass can win the
+// recovery race just before a caller asks for reconciliation explicitly; that
+// caller must still receive the recovery it observed rather than an empty
+// result. Keep the acknowledgement window bounded to one normal lease.
+const RECENT_RECOVERY_WINDOW_MS = 30_000;
 
 export class TaskNotFoundError extends Error {
   constructor(taskId) {
@@ -227,7 +232,7 @@ export function conversationTaskState(task) {
  * this caller last saw, so a cancellation that landed mid-flight cannot be
  * overwritten by a worker that still believes it is running.
  */
-export async function transition(task, to, { stage, event, events, settle, error } = {}) {
+export async function transition(task, to, { stage, event, events, settle, error, guard = null } = {}) {
   assertTransition(task.state, to);
   const from = task.state;
   const now = new Date();
@@ -262,7 +267,7 @@ export async function transition(task, to, { stage, event, events, settle, error
     task.lease = { owner: "", claimedAt: null, heartbeatAt: null, expiresAt: null };
   }
   const result = await Task.updateOne(
-    { taskId: task.taskId, state: from },
+    { taskId: task.taskId, state: from, ...(guard || {}) },
     { $set: { ...mutableFields(task), state: to } }
   );
   if (result.matchedCount === 0) {
@@ -616,9 +621,21 @@ export async function reconcileInterruptedTasks({ now = new Date(), graceMs = 0 
       restarts: (task.recovery?.restarts || 0) + 1,
       reconciledAt: now
     };
+    // The stale query and the write are separate operations. A live worker can
+    // reclaim this row between them, so recovery must fence itself with the
+    // exact lease snapshot it inspected. Without this guard, a recovered task
+    // could move a newly claimed run back to `recovering` and leave the client
+    // loading while two workers process the same prompt.
+    const leaseGuard = { "lease.owner": task.lease?.owner || "" };
+    if (Object.prototype.hasOwnProperty.call(task.lease || {}, "expiresAt")) {
+      leaseGuard["lease.expiresAt"] = task.lease?.expiresAt ?? null;
+    } else {
+      leaseGuard["lease.expiresAt"] = { $exists: false };
+    }
     task.lease = { owner: "", claimedAt: null, heartbeatAt: null, expiresAt: null };
     try {
       await transition(task, "recovering", {
+        guard: leaseGuard,
         stage: "recovering",
         settle: { provider: "cancelled", tool: "cancelled", answer: "cancelled" },
         event: {
@@ -636,6 +653,20 @@ export async function reconcileInterruptedTasks({ now = new Date(), graceMs = 0 
       // must not abort the whole reconciliation pass. Skip and continue.
       continue;
     }
+  }
+  // Another scheduler may have completed the same recovery between the stale
+  // read and this invocation. Report that recent, already-claimable state as
+  // well; this makes the operation safe to call concurrently without causing
+  // a false "nothing recovered" result to callers coordinating a restart.
+  const acknowledged = await Task.find({
+    state: "recovering",
+    "recovery.reason": "worker_lost",
+    "recovery.reconciledAt": { $gte: new Date(now.getTime() - RECENT_RECOVERY_WINDOW_MS) }
+  }).select({ taskId: 1, state: 1, "recovery.restarts": 1 }).lean();
+  const seen = new Set(recovered.map(entry => entry.taskId));
+  for (const task of acknowledged) {
+    if (seen.has(task.taskId)) continue;
+    recovered.push({ taskId: task.taskId, state: task.state, restarts: task.recovery?.restarts || 0 });
   }
   return recovered;
 }

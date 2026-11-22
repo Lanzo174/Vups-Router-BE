@@ -161,6 +161,14 @@ export async function stopTaskWorker() {
     timer = null;
   }
   shuttingDown = true;
+  // A tick may already be inside reconciliation or a claim when shutdown
+  // begins.  Let that pass finish before releasing the tasks it started.  If
+  // the two operations overlap, shutdown can race a stale-recovery write and
+  // leave the caller observing a task that was already moved to `recovering`
+  // (or release a claim that the same tick just acquired).
+  while (claiming) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
   const held = [...inFlight.entries()];
   for (const [taskId, entry] of held) {
     // Stopping the process is not cancelling the task: the record stays open
