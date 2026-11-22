@@ -218,7 +218,10 @@ test("a normal chat message is executed by the worker and answered in the same c
 test("partial output is persisted while the model is still answering, and the whole answer lands in the chat", async () => {
   const cookie = await newUser("partial");
   const answer = Array.from({ length: 40 }, (_, index) => `Sentence ${index} of a long answer.`).join(" ");
-  fakeProvider.state.set({ chatResponseText: answer, streamChunkDelayMs: 25 });
+  // Hold the provider open long enough for the replay reader to observe the
+  // running task and its first durable checkpoint even when the full suite is
+  // starting many isolated Mongo workers in parallel.
+  fakeProvider.state.set({ chatResponseText: answer, streamInitialDelayMs: 250, streamChunkDelayMs: 25 });
 
   const task = await submit(cookie, "Write me a long answer.");
   let partial = null;
@@ -251,7 +254,9 @@ test("partial output is persisted while the model is still answering, and the wh
 test("the event replay carries the same partial output, so a reconnecting chat does not need a second read", async () => {
   const cookie = await newUser("replay");
   const answer = Array.from({ length: 30 }, (_, index) => `Line ${index}.`).join(" ");
-  fakeProvider.state.set({ chatResponseText: answer, streamChunkDelayMs: 25 });
+  // Keep this run observable long enough for the replay request to catch the
+  // first checkpoint even when the full suite is under load.
+  fakeProvider.state.set({ chatResponseText: answer, streamInitialDelayMs: 250, streamChunkDelayMs: 25 });
   const task = await submit(cookie, "Answer at length.");
 
   let seen = null;

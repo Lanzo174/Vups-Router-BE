@@ -260,11 +260,22 @@ export async function transition(task, to, { stage, event, events, settle, error
     if (settle) closeTaskEvents(task, settle);
     appendRunEvents(task, rows);
   }
+  const workerOwnsTerminalCleanup = isTerminal(to) && Boolean(task.lease?.owner);
   if (isTerminal(to)) {
     task.completedAt = now;
     task.expiresAt = new Date(Date.now() + TASK_RETENTION_MS);
     task.activeOperation = { kind: "none" };
     task.lease = { owner: "", claimedAt: null, heartbeatAt: null, expiresAt: null };
+  }
+  // Worker-owned tasks must not become visibly terminal while their temporary
+  // image payload still exists. The task detail route is allowed to observe the
+  // state immediately after this update, so deleting afterward creates a real
+  // race for callers that inspect the task and its attachment rows together.
+  // A worker has a lease owner; user cancellation has no such ownership and
+  // keeps the post-transition cleanup below, where its existing retry/guard
+  // semantics remain unchanged.
+  if (workerOwnsTerminalCleanup) {
+    await deleteTaskImages(task.taskId).catch(() => {});
   }
   const result = await Task.updateOne(
     { taskId: task.taskId, state: from, ...(guard || {}) },
@@ -275,7 +286,7 @@ export async function transition(task, to, { stage, event, events, settle, error
     if (fresh) Object.assign(task, fresh);
     throw new TaskStoppedError(task.taskId, fresh?.state || to);
   }
-  if (isTerminal(to)) {
+  if (isTerminal(to) && !workerOwnsTerminalCleanup) {
     // The run is over, so the pixels it was handed are nobody's to keep. The
     // conversation holds the attachment metadata; the bytes were only ever on
     // loan to the worker.
@@ -659,7 +670,6 @@ export async function reconcileInterruptedTasks({ now = new Date(), graceMs = 0 
   // well; this makes the operation safe to call concurrently without causing
   // a false "nothing recovered" result to callers coordinating a restart.
   const acknowledged = await Task.find({
-    state: "recovering",
     "recovery.reason": "worker_lost",
     "recovery.reconciledAt": { $gte: new Date(now.getTime() - RECENT_RECOVERY_WINDOW_MS) }
   }).select({ taskId: 1, state: 1, "recovery.restarts": 1 }).lean();

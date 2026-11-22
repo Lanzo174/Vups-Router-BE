@@ -241,6 +241,16 @@ async function waitForProviderRequest(count, timeoutMs = 5000) {
   }
 }
 
+async function waitForRunEvent(run, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const doc = await TaskRun.findOne({ runId: run }).lean();
+    if (doc?.events?.length > 0) return doc;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail(`the run ${run} never recorded its first event`);
+}
+
 const CALL = { id: "call_1", name: "write_file", args: { path: SHARED_TARGET } };
 
 test("two tasks in flight at once keep their own lines when the second one answers first", async () => {
@@ -684,7 +694,7 @@ test("a cursor into one task never reads another task's rows", async () => {
 
   fakeProvider.state.set({ modelDelayMs: { [SLOW_MODEL]: 500 } });
   const slow = round({ run: slowRun, cookie, workspacePath: ALPHA, userText: TEXT_A, calls: [CALL] });
-  await new Promise(resolve => setTimeout(resolve, 120));
+  await waitForRunEvent(slowRun);
 
   // The slow task is mid-round: its run is locked and its rows are already
   // stored. Reading the other task with the slow task's cursor must return the

@@ -152,6 +152,8 @@ const MAX_DESKTOP_CALL_ARG_CHARS = 200000;
 // longer than the TTL (a long build, a slow approval) used to delete their own
 // run, which silently reset the round budget and the quota marker.
 export function desktopRunExpired(run, now = Date.now()) {
+  const expiresAt = run?.expiresAt ? new Date(run.expiresAt).getTime() : NaN;
+  if (Number.isFinite(expiresAt) && expiresAt <= now) return true;
   return now - (run?.lastUsedAt || run?.createdAt || 0) > DESKTOP_RUN_TTL_MS;
 }
 
@@ -161,13 +163,25 @@ export function desktopRunExpired(run, now = Date.now()) {
 // instance answering the next round — erased a task the desktop client was
 // still continuing, and nothing recorded what the agent had really done.
 async function loadDesktopRun(runId) {
+  // Expiration must be decided by the same Mongo operation that removes the
+  // stale row. A read followed by delete allowed another request (or Mongo's
+  // TTL monitor) to observe the row between those operations and accidentally
+  // continue an idle run.
+  const cutoff = Date.now() - DESKTOP_RUN_TTL_MS;
+  const expired = await TaskRun.findOneAndDelete({
+    runId,
+    $or: [
+      { expiresAt: { $lte: new Date() } },
+      { lastUsedAt: { $lt: cutoff } },
+      { lastUsedAt: null, createdAt: { $lt: new Date(cutoff) } },
+      { lastUsedAt: { $exists: false }, createdAt: { $lt: new Date(cutoff) } }
+    ]
+  }).lean();
+  if (expired) return null;
   const run = await TaskRun.findOne({ runId }).lean();
-  if (!run) return null;
-  if (desktopRunExpired(run)) {
-    await TaskRun.deleteOne({ _id: run._id }).catch(() => {});
-    return null;
-  }
-  return run;
+  // A concurrent TTL cleanup or older writer can make the delete miss the
+  // stale predicate. Recheck the same policy before returning the run.
+  return desktopRunExpired(run) ? null : run;
 }
 
 // Each accepted round pushes the idle window forward; Mongo's TTL index only
@@ -2622,7 +2636,10 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
             });
             // A retry is a real phase of the turn, so it belongs in the log the
             // user can replay and not only in the server logs.
-            record([providerAttemptEvent({ attempt: event.attempt, step: run.steps, code: event.error?.code })])
+            // Return the write promise. If this is fire-and-forget, the retry
+            // record can finish after the request's finally block and write a
+            // stale `busy: true` snapshot over the released run lock.
+            return record([providerAttemptEvent({ attempt: event.attempt, step: run.steps, code: event.error?.code })])
               .then(rows => addedEvents.push(...rows));
           }
         }
@@ -2877,7 +2894,7 @@ router.post("/desktop-tools/approvals", requireAuth, chatRateLimiter, async (req
     }
 
     await connectToDatabase();
-    const run = await TaskRun.findOne({ runId }).lean();
+    const run = await loadDesktopRun(runId);
     if (!run || desktopRunExpired(run)) {
       return res.status(404).json({
         message: "This task is no longer running. Its steps are saved with the answer in the conversation.",

@@ -705,6 +705,15 @@ export function finalizeProgressLog(run) {
  * "no longer running" rather than an empty list that looks like no progress.
  */
 export async function loadRunEvents({ runId, userId, after = 0 } = {}) {
+  // Fence expiry with the same Mongo operation that removes the stale row.
+  // A read followed by a client-side date check can race a writer refreshing
+  // the run and expose a row that was already past its server-side window.
+  const expired = await TaskRun.findOneAndDelete({
+    runId,
+    userId,
+    expiresAt: { $lte: new Date() }
+  }).select("_id").lean();
+  if (expired) return null;
   const run = await TaskRun.findOne({ runId, userId })
     .select("events approvals expiresAt conversationId steps busy")
     .lean();
