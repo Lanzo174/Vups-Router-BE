@@ -122,6 +122,14 @@ async function configureProvider(cookie, overrides = {}) {
   return response;
 }
 
+async function waitForProviderRequest(count, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (fakeProvider.state.chatRequests.length < count) {
+    if (Date.now() >= deadline) assert.fail(`the provider never saw request ${count}`);
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
 // ─── Service basics ─────────────────────────────────────────────────────────
 
 test("trust proxy accepts explicit Express values instead of hardcoding production", () => {
@@ -1232,18 +1240,25 @@ test("stopping a non-streaming chat aborts upstream work and keeps the submitted
   fakeProvider.state.set({ chatDelayMs: 300 });
 
   const controller = new AbortController();
+  const assistantMessageId = "index-stop-single-1";
   const request = fetch(`${baseURL}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Cookie: cookie },
     body: JSON.stringify({
       stream: false,
       model: "fake-model-mini",
+      assistantMessageId,
       messages: [{ role: "user", content: "This turn will be stopped" }]
     }),
     signal: controller.signal
   });
-  await new Promise(resolve => setTimeout(resolve, 80));
+  await waitForProviderRequest(1);
   assert.equal(fakeProvider.state.chatRequests.length, 1, "the upstream request must be in flight");
+  // Stop is its own request. Closing the socket alone is not a Stop: the turn
+  // would keep generating and still save the answer it owes the conversation.
+  const stopped = await api("/api/chat/stop", { method: "POST", cookie, body: { messageId: assistantMessageId } });
+  assert.equal(stopped.status, 200, stopped.text);
+  assert.equal(stopped.body.stopped, true, "the Stop reached the turn that was running");
   controller.abort();
   await assert.rejects(request, error => error.name === "AbortError");
 

@@ -178,6 +178,19 @@ export const chatRateLimiter = rateLimit({
   message: { message: "Too many chat requests. Please slow down and try again shortly." }
 });
 
+// Checking a model's availability is not a chat: it is one small probe, and a
+// library of a thousand models is checked a few at a time. The ceiling that
+// protects a provider is the number of probes in flight, which the client
+// holds to ten; this only stops one account from asking for the whole library
+// in a single burst.
+export const modelCheckRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: Number(process.env.MODEL_CHECK_RATE_LIMIT_MAX || 600),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "Too many availability checks. Please wait a moment and try again." }
+});
+
 export const vupsGalaxRateLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: Number(process.env.VUPS_CHAT_RATE_LIMIT_MAX || 30),

@@ -32,6 +32,7 @@ import { sharedModelStatus, sharedProviderForChat } from "../sharedModel.js";
 import { resolveOmniRouteChat } from "../omniroute.js";
 import { attachmentMetadata, validateImages } from "../chatImages.js";
 import { resolveTerminalEvent, writeSseEvent } from "../chatTerminal.js";
+import { registerChatTurn, requestChatTurnStop } from "../chatTurns.js";
 import { runPluginToolLoop } from "../plugins/toolChat.js";
 import {
   CONTINUE_TASK_NUDGE,
@@ -44,14 +45,18 @@ import {
   lastUserMessageText,
   normalizeDesktopToolCalls
 } from "../desktopTools.js";
-import TaskRun from "../taskRun.js";
+import TaskRun, { MAX_PROGRESS_EVENTS } from "../taskRun.js";
 import {
+  APPROVAL_STATES,
   answerEvent,
   appendRunEvents,
+  approvalEvent,
   cancelledEvent,
   closeRunningEvents,
   describeToolCall,
+  finalizeProgressLog,
   loadRunEvents,
+  narrationEvent,
   providerAttemptEvent,
   providerFailureEvent,
   settleToolResults,
@@ -202,6 +207,26 @@ async function recordRunEvents(run, events) {
 
 function validDesktopRunId(value) {
   return typeof value === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(value.trim());
+}
+
+/**
+ * The permission rows stored since this round read the run.
+ *
+ * A card is answered between two model rounds, and the round that is already in
+ * flight holds the log copy it read when it started. Its own rows are safe
+ * because it writes them, but a decision the user made while the model was still
+ * answering would be missing from the log saved with the answer unless the
+ * window holding it is read back.
+ */
+async function storedApprovalRows(runId) {
+  try {
+    const stored = await TaskRun.findOne({ runId }).select("approvals").lean();
+    return Array.isArray(stored?.approvals) ? stored.approvals : [];
+  } catch {
+    // A log that is missing one permission line is still the log of the work
+    // that really happened. Failing the answer over it would lose the turn.
+    return [];
+  }
 }
 
 function validateDesktopMessages(value) {
@@ -660,6 +685,13 @@ function storedMessage(message, prior = null) {
     : prior?.attachments;
   if (Array.isArray(attachments) && attachments.length > 0) entry.attachments = attachments;
   if (Array.isArray(prior?.artifacts) && prior.artifacts.length > 0) entry.artifacts = prior.artifacts;
+  // This projection runs over the whole history on every save, so a turn that is
+  // already stored has to keep its own lifecycle. Without these, answering a new
+  // prompt would erase the status, progress and feedback of every earlier reply.
+  if (prior?.status) entry.status = prior.status;
+  if (prior?.errorCode) entry.errorCode = prior.errorCode;
+  if (prior?.feedback) entry.feedback = prior.feedback;
+  if (Array.isArray(prior?.progress) && prior.progress.length > 0) entry.progress = prior.progress;
   return entry;
 }
 
@@ -673,19 +705,9 @@ function trimStoredMessages(messages) {
   return kept;
 }
 export async function persistConversation(userId, conversationId, messages, assistantText, assistant = {}) {
-  let conversation = null;
-  if (conversationId && mongoose.isValidObjectId(conversationId)) {
-    conversation = await Conversation.findOne({ _id: conversationId, userId });
-  }
-  const previous = conversation?.messages ?? [];
-  const byMessageId = new Map(previous.filter(message => message.messageId).map(message => [message.messageId, message]));
-  const storedMessages = messages.map((message, index) => {
-    const prior = (message.messageId && byMessageId.get(message.messageId)) ||
-      (previous[index]?.role === message.role ? previous[index] : null);
-    return storedMessage(message, prior);
-  });
+  let assistantEntry = null;
   if (assistantText !== null) {
-    const assistantEntry = storedMessage(
+    assistantEntry = storedMessage(
       { role: "assistant", content: assistantText, messageId: assistant.messageId },
       null
     );
@@ -697,8 +719,57 @@ export async function persistConversation(userId, conversationId, messages, assi
     if (Array.isArray(assistant.progress) && assistant.progress.length > 0) {
       assistantEntry.progress = assistant.progress;
     }
-    storedMessages.push(assistantEntry);
   }
+  if (assistantEntry && assistant.replyToMessageId) {
+    const draft = new Conversation({ userId, title: "New chat", messages: [assistantEntry] });
+    await draft.validate();
+    const entry = draft.messages[0].toObject();
+    // A worker's input snapshot must never replace messages submitted while it was running.
+    const conversation = await Conversation.findOneAndUpdate(
+      { _id: conversationId, userId, messages: { $elemMatch: { messageId: assistant.replyToMessageId, role: "user" } } },
+      [{ $set: {
+        messages: { $let: {
+          vars: {
+            history: { $filter: { input: "$messages", as: "message", cond: { $ne: ["$$message.messageId", { $literal: entry.messageId }] } } },
+            previous: { $arrayElemAt: [{ $filter: { input: "$messages", as: "message", cond: { $eq: ["$$message.messageId", { $literal: entry.messageId }] } } }, 0] }
+          },
+          in: { $let: {
+            vars: { position: { $cond: [
+              { $literal: assistant.placeAtTail === true },
+              // A retry answered its prompt after other rows for that prompt
+              // already existed; those rows are the history it follows.
+              { $size: "$$history" },
+              { $add: [{ $indexOfArray: [
+                { $map: { input: "$$history", as: "message", in: { $ifNull: ["$$message.messageId", null] } } },
+                { $literal: assistant.replyToMessageId }
+              ] }, 1] }
+            ] } },
+            in: { $slice: [{ $concatArrays: [
+              { $slice: ["$$history", "$$position"] },
+              [{ $mergeObjects: [{ $ifNull: ["$$previous", {}] }, { $literal: entry }] }],
+              { $slice: ["$$history", "$$position", { $size: "$$history" }] }
+            ] }, -MAX_STORED_MESSAGES] }
+          } }
+        } },
+        updatedAt: new Date()
+      } }],
+      { returnDocument: "after", updatePipeline: true }
+    );
+    if (!conversation) throw new ProviderError("The message this response belongs to is no longer available.", 404, "conversation_not_found");
+    return conversation;
+  }
+  let conversation = null;
+  if (conversationId && mongoose.isValidObjectId(conversationId)) {
+    conversation = await Conversation.findOne({ _id: conversationId, userId });
+  }
+  const previous = conversation?.messages ?? [];
+  const byMessageId = new Map(previous.filter(message => message.messageId).map(message => [message.messageId, message]));
+  const storedMessages = messages.map((message, index) => {
+    const prior = (message.messageId && byMessageId.get(message.messageId)) ||
+      (previous[index]?.role === message.role ? previous[index] : null);
+    return storedMessage(message, prior);
+  });
+  if (assistantEntry) storedMessages.push(assistantEntry);
   const kept = trimStoredMessages(storedMessages);
   const firstUser = kept.find(message => message.role === "user");
   const titleSource = (firstUser?.content ?? "").replace(/\s+/g, " ").trim();
@@ -737,6 +808,97 @@ export async function persistConversation(userId, conversationId, messages, assi
   return conversation;
 }
 
+/**
+ * The submission write: the user's own message is durable before any work is
+ * queued, so the chat is in the sidebar and readable whatever the run does next.
+ *
+ * A targeted append rather than a whole-conversation rewrite, because the rows
+ * already stored carry status, progress and feedback that a role/content
+ * projection would drop. A message id that is already stored is not appended
+ * again, so a retried submission cannot duplicate the prompt.
+ *
+ * An id that does not exist yet is created under that id: a caller is allowed to
+ * choose the conversation's identity before it exists, which is what the worker
+ * has always done with it. An id that belongs to another account is refused.
+ *
+ * Returns the conversation id the task must own, or null when the named
+ * conversation is not this user's.
+ */
+export async function persistSubmittedMessage({ userId, conversationId, content, messageId, attachments = [] }) {
+  const entry = { role: "user", content, createdAt: new Date() };
+  if (messageId) entry.messageId = messageId;
+  // Metadata only: the pixels belong to the run that has to send them, never to
+  // the transcript.
+  if (Array.isArray(attachments) && attachments.length > 0) entry.attachments = attachments;
+  const title = String(content || "").replace(/\s+/g, " ").trim().slice(0, 60) || "New chat";
+
+  // A chat opened by the send path is created with the prompt as its handoff
+  // before the task exists, and the same prompt then arrives here. That handoff
+  // row is this message, not an earlier one: adopting it keeps one row per send
+  // instead of writing the prompt twice. Only a trailing row that carries no id
+  // of its own is adopted, so a prompt deliberately repeated in the same chat
+  // is still a second message.
+  const adoptTrailing = async id => {
+    if (!messageId) return false;
+    const stored = await Conversation.findOne({ _id: id, userId }).select("messages").lean();
+    const rows = stored?.messages || [];
+    const last = rows.length - 1;
+    if (last < 0) return false;
+    const row = rows[last];
+    if (row.role !== "user" || row.messageId || row.content !== content) return false;
+    const adopted = await Conversation.updateOne(
+      {
+        _id: id,
+        userId,
+        [`messages.${last}.role`]: "user",
+        [`messages.${last}.content`]: content,
+        [`messages.${last}.messageId`]: { $exists: false }
+      },
+      {
+        $set: {
+          [`messages.${last}.messageId`]: messageId,
+          ...(entry.attachments ? { [`messages.${last}.attachments`]: entry.attachments } : {}),
+          updatedAt: new Date()
+        }
+      }
+    );
+    return adopted.modifiedCount > 0;
+  };
+
+  const append = async id => {
+    if (await adoptTrailing(id)) return String(id);
+    await Conversation.updateOne(
+      messageId ? { _id: id, userId, "messages.messageId": { $ne: messageId } } : { _id: id, userId },
+      {
+        $push: { messages: { $each: [entry], $slice: -MAX_STORED_MESSAGES } },
+        $set: { updatedAt: new Date() }
+      }
+    );
+    return String(id);
+  };
+
+  const create = async id => {
+    const created = new Conversation({ ...(id ? { _id: id } : {}), userId, title, messages: [entry] });
+    try {
+      await created.save();
+      return String(created._id);
+    } catch (error) {
+      if (error?.code !== 11000) throw error;
+      // Something claimed this id between the read and the write: either this
+      // account's own concurrent submission, or a chat nobody here may write to.
+      const owner = await Conversation.findOne({ _id: created._id }).select("userId").lean();
+      if (!owner || String(owner.userId) !== String(userId)) return null;
+      return append(owner._id);
+    }
+  };
+
+  if (!conversationId || !mongoose.isValidObjectId(conversationId)) return create(null);
+  const existing = await Conversation.findOne({ _id: conversationId }).select("userId").lean();
+  if (!existing) return create(conversationId);
+  if (String(existing.userId) !== String(userId)) return null;
+  return append(existing._id);
+}
+
 function generatedArtifactStatus(finishReason, failure) {
   if (failure || (finishReason && finishReason !== "stop" && finishReason !== "end_turn" && finishReason !== "stop_sequence")) {
     return "partial";
@@ -754,7 +916,9 @@ export async function persistGeneratedTurn({
   failure,
   title,
   requestId,
-  progress
+  progress,
+  replyToMessageId,
+  placeAtTail = false
 }) {
   const status = generatedArtifactStatus(finishReason, failure);
   const targetConversationId = conversationId && mongoose.isValidObjectId(conversationId)
@@ -784,7 +948,7 @@ export async function persistGeneratedTurn({
     String(targetConversationId),
     messages,
     summary,
-    { messageId, artifacts, status: turnStatus, errorCode: failure?.code, progress }
+    { messageId, artifacts, status: turnStatus, errorCode: failure?.code, progress, replyToMessageId, placeAtTail }
   );
   return { conversation, artifact: saved.artifact, artifactError: saved.error, summary };
 }
@@ -792,7 +956,7 @@ export async function persistGeneratedTurn({
 // A submitted message is durable before the provider is called, so every way a
 // turn can end without an answer still needs a record. Without it a reload shows
 // a chat that looks truncated with nothing to explain or retry.
-export async function recordUnansweredTurn(userId, conversationId, messages, assistantMessageId, failure) {
+export async function recordUnansweredTurn(userId, conversationId, messages, assistantMessageId, failure, replyToMessageId) {
   const interrupted = failure?.code === "client_aborted";
   try {
     const conversation = await persistConversation(
@@ -805,7 +969,8 @@ export async function recordUnansweredTurn(userId, conversationId, messages, ass
       {
         messageId: assistantMessageId,
         status: interrupted ? "interrupted" : "failed",
-        errorCode: interrupted ? "cancelled" : failure?.code
+        errorCode: interrupted ? "cancelled" : failure?.code,
+        replyToMessageId
       }
     );
     return String(conversation._id);
@@ -1010,7 +1175,7 @@ function createStreamProgress(res, messageId) {
   };
 }
 function sendSseHeartbeat(res) {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.destroyed) return;
   res.write(": keepalive\n\n");
 }
 
@@ -1329,7 +1494,7 @@ function vupsStreamFailure(payload, { url, requestId, model, attempt }) {
 // Errors delivered inside an already-open SSE stream still go through the
 // shared classifier. A context-limit payload must not become a generic stream
 // interruption just because the HTTP response had already started.
-function streamingProviderFailure(payload, detail, model) {
+export function streamingProviderFailure(payload, detail, model) {
   const diagnostic = buildProviderFailureDiagnostic({
     status: null,
     payload,
@@ -2228,6 +2393,40 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
 
     await connectToDatabase();
 
+    // Save-first: the prompt is conversation data before it is a model request.
+    // It is stored under the id the app chose, as the first thing this route
+    // does, so nothing slower — a provider failure, a closed window, a busy
+    // run — can end the turn with the user's words missing. The message id
+    // makes a retried round the same message rather than a second copy.
+    const userMessageId = parseMessageId(body.userMessageId);
+    const incoming = validated.messages[validated.messages.length - 1];
+    let savedConversationId = "";
+    if (userMessageId && incoming?.role === "user" && String(incoming.content || "").trim()) {
+      try {
+        savedConversationId = await persistSubmittedMessage({
+          userId: req.userId,
+          conversationId: requestedConversationId && mongoose.isValidObjectId(requestedConversationId)
+            ? requestedConversationId
+            : "",
+          content: incoming.content,
+          messageId: userMessageId
+        });
+      } catch {
+        return res.status(500).json({
+          message: "Your message could not be saved, so it was not sent. Try again.",
+          code: "persist_failed"
+        });
+      }
+      if (!savedConversationId) {
+        return res.status(403).json({
+          message: "That conversation belongs to another account.",
+          code: "conversation_forbidden"
+        });
+      }
+    }
+    const runConversationId = savedConversationId ||
+      (requestedConversationId && mongoose.isValidObjectId(requestedConversationId) ? requestedConversationId : "");
+
     // The run's state lives in Mongo, so it is read after the connection is up.
     // An expired run is dropped instead of inherited: a fresh round budget and a
     // fresh quota marker are honest, continuing a half-forgotten task is not.
@@ -2238,7 +2437,7 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
     if (run?.busy) {
       return res.status(409).json({ message: "This desktop tool run is already waiting for a model response.", code: "run_busy" });
     }
-    if (run && requestedConversationId && run.conversationId && requestedConversationId !== run.conversationId) {
+    if (run && runConversationId && run.conversationId && runConversationId !== run.conversationId) {
       return res.status(400).json({ message: "This desktop tool run is attached to another conversation.", code: "run_conversation_mismatch" });
     }
 
@@ -2279,7 +2478,7 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
       const created = await TaskRun.create({
         runId,
         userId: req.userId,
-        conversationId: requestedConversationId || "",
+        conversationId: runConversationId,
         workspacePath: requestedWorkspacePath,
         steps: 0,
         pending: [],
@@ -2317,6 +2516,13 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
       return res.status(409).json({ message: "This desktop tool run is already waiting for a model response.", code: "run_busy" });
     }
     run = claimed;
+    // A run started before this send saved the chat gets the saved chat now,
+    // so its tool calls, its final answer and the sidebar all agree on one
+    // conversation.
+    if (!run.conversationId && runConversationId) {
+      run.conversationId = runConversationId;
+      await TaskRun.updateOne({ runId }, { $set: { conversationId: runConversationId } }).catch(() => {});
+    }
     // Progress recording must never change how a round responds: a log write
     // that fails is dropped and the turn keeps its real outcome.
     const record = async (events, settle = null) => {
@@ -2332,14 +2538,11 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
     };
     const controller = new AbortController();
     res.on("close", () => {
-      if (!res.writableEnded) {
-        // The client left, so no response can clear the flag later. Releasing it
-        // here is what lets "Stop, then send again" reach the run instead of
-        // reading a finished round as one still in flight.
-        run.busy = false;
-        saveDesktopRun(run).catch(() => {});
-        controller.abort();
-      }
+      // Only the abort belongs here. A release written from this callback lands
+      // before the interrupted state does, so the next round claims the run
+      // while this one is still writing its own log over it. The finally below
+      // owns the release: it saves the stopped state first, then clears the flag.
+      if (!res.writableEnded) controller.abort();
     });
     try {
       // Everything the app reported since the previous round is settled into
@@ -2400,7 +2603,7 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
               // A brand new chat has no conversation id yet, and Qoder resumes
               // its paused session per conversation, so the run id stands in
               // until the chat document exists.
-              conversationId: requestedConversationId || runId,
+              conversationId: run.conversationId || runId,
               requestId: req.requestId,
               attempt: attempt + 1
             },
@@ -2533,7 +2736,13 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
           const { id, tool, path } = describeToolCall(call);
           return { id, tool, path };
         });
-        const callEvents = await record(toolCallEvents(toolCalls));
+        // The model's own sentence about this step, when it wrote one next to its
+        // calls, goes into the log before the call rows: it is the first thing the
+        // turn really said, and it is the user's chronology of the work.
+        const callEvents = await record([
+          narrationEvent(result.content, { step: run.steps }),
+          ...toolCallEvents(toolCalls)
+        ]);
         // The app posts the next round the moment it finishes these calls, and a
         // quick local read outruns a release written after the response, so the
         // flag clears before the calls are handed over.
@@ -2577,7 +2786,14 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
         provider: "completed",
         task: "completed"
       });
-      const progress = (run.events || []).slice();
+      // The log travels with the answer, so a reloaded chat shows the steps that
+      // really ran, permission waits included, and not only what the turn
+      // concluded. A wait this turn never heard the end of is saved as what it
+      // was: unfinished, rather than still running forever.
+      const progress = finalizeProgressLog({
+        ...run,
+        approvals: await storedApprovalRows(runId)
+      });
       const persistMessages = validated.messages.filter(message =>
         (message.role === "user" || message.role === "assistant") &&
         typeof message.content === "string" &&
@@ -2624,6 +2840,91 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
   }
 });
 
+/**
+ * One permission transition of a run the caller already owns. The decision is
+ * made in the native layer on this user's machine and this route only records
+ * that it happened, in wording this file owns, so a reload can show the wait and
+ * the choice that followed it. It runs nothing and grants nothing: a row here
+ * cannot make a protected operation succeed, and enforcement stays where the
+ * filesystem is. The append is atomic and lives in its own window, so a model
+ * round still holding its copy of the progress log cannot overwrite it.
+ */
+router.post("/desktop-tools/approvals", requireAuth, chatRateLimiter, async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const runId = typeof body.runId === "string" ? body.runId.trim() : "";
+    if (!validDesktopRunId(runId)) {
+      return res.status(400).json({ message: "A valid desktop tool run id is required.", code: "invalid_run_id" });
+    }
+    const state = typeof body.state === "string" ? body.state.trim().toLowerCase() : "";
+    if (!APPROVAL_STATES.includes(state)) {
+      return res.status(400).json({
+        message: "That permission state is not one this app records.",
+        code: "invalid_approval_state"
+      });
+    }
+    const event = approvalEvent({
+      requestId: body.requestId,
+      state,
+      tool: body.tool,
+      path: body.path
+    });
+    if (!event) {
+      return res.status(400).json({
+        message: "A permission request is recorded against its own request id.",
+        code: "invalid_approval_request"
+      });
+    }
+
+    await connectToDatabase();
+    const run = await TaskRun.findOne({ runId }).lean();
+    if (!run || desktopRunExpired(run)) {
+      return res.status(404).json({
+        message: "This task is no longer running. Its steps are saved with the answer in the conversation.",
+        code: "run_not_found"
+      });
+    }
+    if (String(run.userId) !== String(req.userId)) {
+      return res.status(403).json({ message: "That desktop tool run belongs to another account.", code: "run_forbidden" });
+    }
+    const conversationId = typeof body.conversationId === "string" ? body.conversationId.trim() : "";
+    if (conversationId && run.conversationId && conversationId !== run.conversationId) {
+      return res.status(400).json({
+        message: "This desktop tool run is attached to another conversation.",
+        code: "run_conversation_mismatch"
+      });
+    }
+
+    // Numbered from the same counter the rounds use, so the merged timeline is
+    // in the order things happened and not in the order the two windows saved.
+    // The copy is what gets numbered: the run read above keeps its own rows.
+    const [row] = appendRunEvents({ ...run }, [event]);
+
+    // A report the app repeats — a retry after a dropped connection, the same
+    // card answered twice — adds no second line. The condition is part of the
+    // write rather than a look made before it, because two posts that arrive
+    // together can both pass a check neither one had landed yet.
+    const saved = await TaskRun.updateOne(
+      { runId, userId: req.userId, approvals: { $not: { $elemMatch: { key: event.key, code: event.code } } } },
+      {
+        $push: { approvals: { $each: [row], $slice: -MAX_PROGRESS_EVENTS } },
+        $set: runActivity(run)
+      }
+    );
+    if (saved.matchedCount === 1) return res.json({ runId, events: [row] });
+
+    // Nothing was written, and there are two honest reasons for it: the same
+    // transition is already stored, or the run ended while this report was in
+    // the air. Which one it was is worth one read, because the app is being
+    // told whether its record of the decision was kept.
+    const settled = await TaskRun.findOne({ runId }, { approvals: 1 }).lean();
+    const logged = (settled?.approvals || []).some(entry => entry?.key === event.key && entry?.code === event.code);
+    return res.json({ runId, events: [], deduped: logged });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 router.get("/desktop-tools/events", requireAuth, chatRateLimiter, async (req, res, next) => {
   try {
     const runId = typeof req.query.runId === "string" ? req.query.runId.trim() : "";
@@ -2648,7 +2949,18 @@ router.get("/desktop-tools/events", requireAuth, chatRateLimiter, async (req, re
   }
 });
 
-router.post("/", requireAuth, chatRateLimiter, async (req, res, next) => {
+// Stop is its own request. A socket that closes is not a Stop: the turn keeps
+// generating and keeps its answer unless this arrives for that exact turn.
+router.post("/stop", requireAuth, chatRateLimiter, (req, res) => {
+  const messageId = parseMessageId(req.body?.messageId);
+  if (!messageId) {
+    return res.status(400).json({ message: "Name the response you want to stop.", code: "invalid_message_id" });
+  }
+  const { stopped } = requestChatTurnStop({ userId: req.userId, messageId });
+  return res.json({ stopped });
+});
+
+async function runChatTurn(req, res, next) {
   try {
     const body = req.body || {};
     let continuation;
@@ -2714,7 +3026,10 @@ router.post("/", requireAuth, chatRateLimiter, async (req, res, next) => {
         code: "concurrency_limit"
       });
     }
-    res.on("close", () => releaseSlot(req.userId));
+    // The slot belongs to the turn, not to the socket. It is handed back when
+    // the handler settles, so a client that disappears mid-answer cannot open a
+    // second request while the first one is still spending the account's quota.
+    res.locals.chatSlotHeld = true;
     try {
       await consumeDailyQuota(req.userId);
     } catch (error) {
@@ -2768,6 +3083,7 @@ router.post("/", requireAuth, chatRateLimiter, async (req, res, next) => {
       let fallbackUsed = false;
       let pluginRun = null;
       const halted = new AbortController();
+      let clientAborted = false;
       // Stop ends the turn, not the submission. The message is already durable
       // by now, so every way this branch gives up has to leave the same
       // interrupted record the next load can show and retry. The id is stable,
@@ -2776,12 +3092,17 @@ router.post("/", requireAuth, chatRateLimiter, async (req, res, next) => {
         recordUnansweredTurn(req.userId, prospectiveId, validated.messages, assistantMessageId, {
           code: "client_aborted"
         });
-      res.on("close", () => {
-        if (!res.writableEnded) halted.abort();
+      res.locals.chatTurn = registerChatTurn({
+        userId: req.userId,
+        messageId: assistantMessageId,
+        conversationId: prospectiveId,
+        controller: halted,
+        onStop: () => { clientAborted = true; }
       });
-      // Stop and client disconnect are the only default bounds while this route
-      // holds the turn. A positive CHAT_TOTAL_TIMEOUT_MS adds an explicit
-      // deadline for deployments that want one.
+      // An explicit Stop is the only default bound while this route holds the
+      // turn. A positive CHAT_TOTAL_TIMEOUT_MS adds a deadline for deployments
+      // that want one. A closed socket is not a bound: the answer is still owed
+      // to the conversation, so the turn runs on and saves it.
       const turnSignal = CHAT_TOTAL_TIMEOUT_MS > 0
         ? AbortSignal.any([halted.signal, AbortSignal.timeout(CHAT_TOTAL_TIMEOUT_MS)])
         : halted.signal;
@@ -2908,11 +3229,15 @@ router.post("/", requireAuth, chatRateLimiter, async (req, res, next) => {
 
     const controller = new AbortController();
     let clientAborted = false;
-    res.on("close", () => {
-      if (!res.writableEnded) {
-        clientAborted = true;
-        controller.abort();
-      }
+    // Only Stop sets this. A client that goes away mid-answer leaves the turn
+    // generating: the conversation is owed the whole reply, and the next load
+    // reads it from the database rather than from a socket that no longer exists.
+    res.locals.chatTurn = registerChatTurn({
+      userId: req.userId,
+      messageId: assistantMessageId,
+      conversationId: prospectiveId,
+      controller,
+      onStop: () => { clientAborted = true; }
     });
 
     let toolRun = null;
@@ -2930,7 +3255,11 @@ router.post("/", requireAuth, chatRateLimiter, async (req, res, next) => {
         conversationId: prospectiveId
       });
     } catch (error) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) {
+        await recordUnansweredTurn(req.userId, prospectiveId, validated.messages, assistantMessageId, { code: "client_aborted" });
+        if (!res.writableEnded) res.end();
+        return;
+      }
       console.warn("Plugin tool loop skipped:", error?.name || "UnknownError", error?.code || "");
     }
 
@@ -2954,7 +3283,11 @@ router.post("/", requireAuth, chatRateLimiter, async (req, res, next) => {
         );
         break;
       } catch (error) {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted) {
+          await recordUnansweredTurn(req.userId, prospectiveId, validated.messages, assistantMessageId, { code: "client_aborted" });
+          if (!res.writableEnded) res.end();
+          return;
+        }
         if (error instanceof ProviderError) {
           logProviderFailure(provider, error);
           if (!fallbackUsed && canTrySharedFallback(provider, error)) {
@@ -3247,6 +3580,17 @@ router.post("/", requireAuth, chatRateLimiter, async (req, res, next) => {
     }
     return next(error);
   }
+}
+
+// The turn outlives the socket it was submitted on, so its cleanup is keyed to
+// the handler settling rather than to the response closing.
+router.post("/", requireAuth, chatRateLimiter, (req, res, next) => {
+  runChatTurn(req, res, next)
+    .finally(() => {
+      res.locals.chatTurn?.release();
+      if (res.locals.chatSlotHeld) releaseSlot(req.userId);
+    })
+    .catch(next);
 });
 
 export default router;

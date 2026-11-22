@@ -53,7 +53,7 @@ const fakeProvider = await startFakeProvider();
 
 const { default: app } = await import("./index.js");
 const { default: mongoose } = await import("mongoose");
-const { MAX_TASK_DESCRIPTION_CHARS } = await import("./task.js");
+const { MAX_TASK_MESSAGE_CHARS } = await import("./task.js");
 const connectToDatabase = (await import("./db.js")).default;
 const { default: Task } = await import("./task.js");
 const state = await import("./taskState.js");
@@ -229,7 +229,7 @@ test("PH3-01 a submission that is refused creates no record at all", async () =>
   const tooLong = await api("/api/tasks", {
     method: "POST",
     cookie,
-    body: { prompt: "x".repeat(MAX_TASK_DESCRIPTION_CHARS + 1) }
+    body: { prompt: "x".repeat(MAX_TASK_MESSAGE_CHARS + 1) }
   });
   assert.equal(tooLong.status, 400, JSON.stringify(tooLong.body));
   assert.equal(tooLong.body.code, "invalid_prompt", "an over-long description was refused for the wrong reason");

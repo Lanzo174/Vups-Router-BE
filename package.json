@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "nodemon src/index.js",
     "start": "node src/index.js",
-    "test": "node --test",
+    "test": "node --test-isolation=process --require ./scripts/ensure-mongo-dbpath.cjs --test",
     "verify": "node scripts/verify-backend.mjs",
     "check:vups-vision": "node scripts/check-vups-vision.mjs",
     "rotate-provider-keys": "node scripts/rotate-provider-keys.mjs"

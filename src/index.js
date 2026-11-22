@@ -28,6 +28,7 @@ import {
 } from "./serviceRole.js";
 import { requireJsonBody, verifyOrigin } from "./middleware.js";
 import { chatJsonBodyLimit } from "./chatImages.js";
+import { COMBO_CONFIG_BODY_LIMIT } from "./comboConfig.js";
 import { emailProviderConfiguration } from "./email.js";
 import { resetEmailDeliveryState } from "./resetDeliveryHealth.js";
 import { vupsExecutionConfiguration, vupsTextConfiguration, vupsVisionConfiguration } from "./vupsGalax.js";
@@ -137,13 +138,21 @@ app.use("/api", (_req, res, next) => {
 // chatImages.js (base64 inflates decoded bytes by ~4/3).
 const defaultJsonParser = express.json({ limit: "512kb" });
 const chatJsonParser = express.json({ limit: chatJsonBodyLimit() });
+// Saving a Combo configuration carries the whole selection, and the selection
+// may be as large as the account's library. That body becomes one document, so
+// its limit is the document's own ceiling rather than an arbitrary model count.
+const comboConfigParser = express.json({ limit: COMBO_CONFIG_BODY_LIMIT });
 app.use((req, res, next) => {
   const isChatRoute =
     req.path === "/api/chat" ||
     req.path.startsWith("/api/chat/") ||
     req.path === "/api/combo/chat" ||
-    req.path.startsWith("/api/combo/chat/");
-  return (isChatRoute ? chatJsonParser : defaultJsonParser)(req, res, next);
+    req.path.startsWith("/api/combo/chat/") ||
+    (req.method === "POST" && (req.path === "/api/tasks" || req.path === "/api/tasks/"));
+  const isComboConfigRoute = req.method === "PUT" && req.path === "/api/combo";
+  if (isChatRoute) return chatJsonParser(req, res, next);
+  if (isComboConfigRoute) return comboConfigParser(req, res, next);
+  return defaultJsonParser(req, res, next);
 });
 app.use(requireJsonBody);
 app.use(verifyOrigin(originAllowed));

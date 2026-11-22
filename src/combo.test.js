@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import net from "node:net";
 import { after, test } from "node:test";
 
 process.env.NODE_ENV = "test";
@@ -76,14 +77,14 @@ async function signupUser() {
   return { cookie: sessionCookie(response), email };
 }
 
-async function saveProvider(cookie, { id, name, key = FAKE_API_KEY, models = FAKE_MODELS }) {
+async function saveProvider(cookie, { id, name, key = FAKE_API_KEY, models = FAKE_MODELS, baseUrl = fake.baseUrl }) {
   const response = await api(`/api/settings/providers/${id}`, {
     method: "PUT",
     cookie,
     body: {
       provider: name,
       providerId: id,
-      baseUrl: fake.baseUrl,
+      baseUrl,
       apiKey: key,
       providerType: "openai_compatible",
       model: models[0],
@@ -1138,4 +1139,650 @@ test("a run that produced no answer stores no conversation", async () => {
   assert.deepEqual(list.body.conversations, [], "a failed run must not leave an empty chat behind");
   const missing = await api(`/api/conversations/${conversationId}`, { cookie });
   assert.equal(missing.status, 404, missing.text);
+});
+
+// ─── Phase 5 gaps: the transport failures failover has to survive ────────────
+//
+// The proofs above move on the provider's own refusal — a 429, a 402, a 500. A
+// split deployment adds failures that never arrive as a status line: a model that
+// stops answering, a peer whose port is closed, and a retry that must stay inside
+// one model instead of reaching two at once. Those are the cases here.
+
+test("a model that stops answering fails over when its attempt deadline expires", async () => {
+  const { cookie } = await comboUser({ settings: { timeoutMs: 5000 } });
+  // Only the first candidate hangs. The deadline is the orchestrator's own
+  // AbortSignal, whose floor is 5s, so this test pays that wait once and proves
+  // the expiry is read as a temporary failure rather than as a stalled run.
+  fake.state.set({ modelDelayMs: { [FAKE_MODELS[0]]: 8000 } });
+  clearRequestLog();
+
+  const run = await runCombo(cookie);
+  assert.equal(run.status, 200, run.raw);
+  assert.deepEqual(requestedModels(), [FAKE_MODELS[0], FAKE_MODELS[1]]);
+  assertOneAtATime();
+
+  const failed = eventOfType(run.events, "model").find(event => event.status === "failed");
+  assert.ok(failed, run.raw);
+  assert.equal(failed.category, "timeout");
+  assert.equal(failed.willSwitch, true);
+  assert.match(failed.reason, /timed out/i);
+  const done = doneEvent(run.events);
+  assert.ok(done, run.raw);
+  assert.equal(done.attemptedCount, 2);
+  assert.equal(done.finalModel.model, FAKE_MODELS[1]);
+  assert.deepEqual(done.switches.map(entry => entry.category), ["timeout"]);
+  assert.equal(deltaText(run.events), `ANSWER:${FAKE_MODELS[1]}`);
+  assertNoProviderLeak(run.raw);
+});
+
+test("a provider whose port is closed fails over to the next model, transport and all", async () => {
+  // A listener opened on an ephemeral port and then closed: the address is
+  // syntactically perfect and nothing answers it. This is the failure no status
+  // code can describe, so the classification has to come from the socket itself.
+  const listener = net.createServer();
+  await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
+  const deadPort = listener.address().port;
+  await new Promise(resolve => listener.close(resolve));
+
+  fake.state.reset();
+  fake.state.set({ chatResponder: answerResponder() });
+  const { cookie } = await signupUser();
+  await saveProvider(cookie, {
+    id: "combo-dead-port",
+    name: "Combo Dead Port",
+    models: ["ghost-model"],
+    baseUrl: `http://127.0.0.1:${deadPort}/v1`
+  });
+  await saveProvider(cookie, { id: "combo-a", name: "Combo A", models: FAKE_MODELS });
+  const { catalog } = await comboState(cookie);
+  const dead = modelsFor(catalog, "combo-dead-port", ["ghost-model"]);
+  const live = modelsFor(catalog, "combo-a", FAKE_MODELS);
+  await selectModels(cookie, [...dead, ...live]);
+  clearRequestLog();
+
+  const run = await runCombo(cookie);
+  assert.equal(run.status, 200, run.raw);
+  // The refused address never reaches the fake provider's log — that is the point of
+  // it — so the evidence that the first candidate was really attempted is the event
+  // stream below. What the log proves is the other half: one request to the model it
+  // moved on to, and no second try at the dead one.
+  assert.deepEqual(
+    requestedModels(),
+    [FAKE_MODELS[0]],
+    "an unreachable provider must cost the live model exactly one request"
+  );
+  assertOneAtATime();
+
+  const failed = eventOfType(run.events, "model").find(event => event.status === "failed");
+  assert.ok(failed, run.raw);
+  assert.equal(failed.model, "ghost-model", "the dead provider's model was not the first attempt");
+  assert.equal(failed.attempt, 1);
+  assert.equal(failed.category, "network_error");
+  assert.equal(failed.willSwitch, true);
+  assert.match(failed.reason, /could not be reached/i);
+  const done = doneEvent(run.events);
+  assert.ok(done, run.raw);
+  assert.equal(done.attemptedCount, 2);
+  assert.deepEqual(done.switches.map(entry => entry.category), ["network_error"]);
+  assert.equal(done.finalModel.model, FAKE_MODELS[0]);
+  assert.equal(deltaText(run.events), `ANSWER:${FAKE_MODELS[0]}`);
+  assertNoProviderLeak(run.raw);
+});
+
+test("HTTP 422 is the request's own fault, so no other model is asked", async () => {
+  const { cookie } = await comboUser();
+  fake.state.set({
+    modelFailures: {
+      [FAKE_MODELS[0]]: { status: 422, message: "Unprocessable Request Entity: bad message schema." }
+    }
+  });
+  clearRequestLog();
+
+  const run = await runCombo(cookie);
+  assert.deepEqual(requestedModels(), [FAKE_MODELS[0]], "a malformed request must not fan out to the next model");
+  const error = errorEvent(run.events);
+  assert.ok(error, run.raw);
+  assert.equal(error.code, "non_retryable_failure");
+  assert.match(error.message, /request payload/i);
+  assert.match(error.message, /stopped instead of trying another model/i);
+  assert.equal(doneEvent(run.events), null);
+  assert.equal(eventOfType(run.events, "delta").length, 0);
+  assert.equal(eventOfType(run.events, "stage").filter(entry => entry.phase === "switching").length, 0);
+  const failed = eventOfType(run.events, "model").find(entry => entry.status === "failed");
+  assert.equal(failed.category, null);
+  assert.equal(failed.willSwitch, false);
+  assertNoProviderLeak(run.raw);
+});
+
+test("a same-model retry stays inside its model and never opens a second request", async () => {
+  const { cookie } = await comboUser({ settings: { retries: 2 } });
+  // Two refusals then an answer, all on the first candidate. The retry budget
+  // belongs to that model: what must never happen is the next candidate starting
+  // while this one is still being retried, or one model being asked twice for a
+  // single attempt.
+  fake.state.set({
+    modelFailures: {
+      [FAKE_MODELS[0]]: { status: 429, remaining: 2, message: "Rate limit reached for requests." }
+    }
+  });
+  clearRequestLog();
+
+  const run = await runCombo(cookie);
+  assert.equal(run.status, 200, run.raw);
+  assert.deepEqual(
+    requestedModels(),
+    [FAKE_MODELS[0], FAKE_MODELS[0], FAKE_MODELS[0]],
+    "the retry budget left its model or one attempt cost two provider calls"
+  );
+  assertOneAtATime();
+
+  const done = doneEvent(run.events);
+  assert.ok(done, run.raw);
+  assert.equal(done.attemptedCount, 1, "a retry inside one model is not another model attempted");
+  assert.equal(done.switches.length, 0);
+  assert.equal(done.finalModel.model, FAKE_MODELS[0]);
+  assert.equal(eventOfType(run.events, "model").filter(entry => entry.status === "started").length, 1);
+  assert.equal(deltaText(run.events), `ANSWER:${FAKE_MODELS[0]}`);
+  assertNoProviderLeak(run.raw);
+});
+
+// ─── Production-readiness pass after the main/executor split ─────────────────
+//
+// The proofs above cover what a provider answers. A split deployment adds failures
+// that never come from the model: a credential the runner cannot decrypt, a cancel
+// that lands between two attempts, a history read that dies while the answer is
+// being handed over, and the question of whether a Combo turn is allowed to create
+// task work or tool calls at all. Each test below is one of those cases.
+
+const { activeSlotCount } = await import("./usage.js");
+const { default: Task } = await import("./task.js");
+const { default: ProviderConfig } = await import("./providerConfig.js");
+const { default: Conversation } = await import("./conversation.js");
+
+// The server's own close event lands just after the client sees the end of the
+// stream, so a slot assertion that read the counter synchronously would race the
+// release. A leaked slot never returns to zero, so this still fails a real leak.
+async function slotReleased(userId, label) {
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline && activeSlotCount(userId) !== 0) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(activeSlotCount(userId), 0, label);
+}
+
+// Requirement 3, in the shape the split deployment actually produced: the key is
+// unreadable before any HTTP exchange, so no model is asked and no other model is
+// allowed to cover for it.
+test("a stored key the server cannot decrypt stops the run without failover", async () => {
+  const { cookie, email } = await comboUser();
+  const user = await User.findOne({ email }).lean();
+  await ProviderConfig.updateOne(
+    { userId: user._id, configId: "combo-a" },
+    { $set: { encryptedApiKey: "v2:000000000000:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAA" } }
+  );
+  clearRequestLog();
+
+  const run = await runCombo(cookie);
+  assert.equal(fake.state.chatRequests.length, 0, "an unreadable key must not reach any provider");
+  const error = errorEvent(run.events);
+  assert.ok(error, run.raw);
+  assert.equal(error.code, "non_retryable_failure");
+  assert.match(error.message, /could not be read/i);
+  assert.equal(doneEvent(run.events), null);
+  assert.equal(eventOfType(run.events, "stage").filter(entry => entry.phase === "switching").length, 0);
+  const failed = eventOfType(run.events, "model");
+  assert.deepEqual(failed.map(entry => entry.status), ["started", "failed"], "the run stops at the first candidate, so no second model is contacted");
+  assert.equal(failed[1].willSwitch, false);
+  assertNoProviderLeak(run.raw);
+
+  const restored = await comboState(cookie);
+  assert.equal(restored.config.selected.length, 3, "a stopped run keeps the selection");
+});
+
+// Requirement 5 in the window the first cancellation test does not cover: the run
+// has already given up on the model and is sitting in the backoff before the retry
+// or the next candidate.
+test("cancelling during a same-model retry backoff stops every later attempt", async () => {
+  const { cookie } = await comboUser({ settings: { retries: 1 } });
+  fake.state.set({ modelFailures: { [FAKE_MODELS[0]]: { status: 429, message: "Rate limit reached for requests." } } });
+  clearRequestLog();
+
+  const controller = new AbortController();
+  let seen = "";
+  const response = await fetch(`${baseURL}/api/combo/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ messages: [{ role: "user", content: "Write a long essay." }] }),
+    signal: controller.signal
+  });
+  const reading = (async () => {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      seen += decoder.decode(value, { stream: true });
+    }
+  })().catch(error => assert.equal(error.name, "AbortError"));
+
+  await waitFor(() => fake.state.chatRequests.length === 1);
+  // The backoff after one retry is 700ms, so this lands inside it with room left.
+  await new Promise(resolve => setTimeout(resolve, 150));
+  controller.abort();
+  await reading;
+
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  assert.deepEqual(requestedModels(), [FAKE_MODELS[0]], "the retry or the next model ran after cancellation");
+  assert.equal(fake.state.chatMaxInFlight, 1);
+  assert.equal(seen.includes('"type":"done"'), false, "a cancelled run must not report success");
+  assert.equal(fake.state.chatInFlight, 0, "the cancelled request was left open");
+
+  fake.state.set({ modelFailures: {} });
+  const afterCancel = await runCombo(cookie);
+  assert.ok(doneEvent(afterCancel.events), afterCancel.raw);
+});
+
+// Requirement 7: a Combo turn is an inline request on the API service. It must not
+// enqueue durable task work, and it must not hand the model any tools at all —
+// which is what makes a duplicate tool call impossible rather than merely unlikely.
+test("a Combo run creates no task record and sends no tool contract", async () => {
+  const { cookie, email } = await comboUser();
+  const user = await User.findOne({ email }).lean();
+  fake.state.set({
+    modelFailures: { [FAKE_MODELS[0]]: { status: 429, message: "Rate limit reached for requests." } }
+  });
+  clearRequestLog();
+
+  assert.equal(await Task.countDocuments({ userId: user._id }), 0);
+  const history = [
+    { role: "user", content: "My project uses a binary tree." },
+    { role: "assistant", content: "Understood - a binary tree." },
+    { role: "user", content: "Now explain recursion briefly." }
+  ];
+  const run = await runCombo(cookie, history);
+  const done = doneEvent(run.events);
+  assert.ok(done, run.raw);
+  assert.equal(done.finalModel.model, FAKE_MODELS[1]);
+  assert.equal(await Task.countDocuments({ userId: user._id }), 0, "a Combo turn must not start task work");
+  assert.equal(await Task.countDocuments(), 0, "a Combo turn must not start task work for anyone");
+
+  for (const request of fake.state.chatRequests) {
+    assert.equal("tools" in request.body, false, "Combo requests carry no tool registry");
+    assert.equal("tool_choice" in request.body, false);
+    assert.equal(request.body.stream, false);
+    assert.deepEqual(
+      [...new Set(request.body.messages.map(message => message.role))],
+      ["user", "assistant"],
+      "a Combo model receives the conversation and nothing else - no system tool protocol, no tool results"
+    );
+  }
+});
+
+// Requirement 7's other half: resending the same turn must not double the stored
+// answer. The provider request is spent again, and this records that honestly.
+test("resubmitting the same turn stores the answer once, not twice", async () => {
+  const { cookie } = await workingComboUser();
+  const assistantMessageId = String(new mongoose.Types.ObjectId());
+  const messages = [{ role: "user", content: "Explain recursion briefly." }];
+  const first = await runCombo(cookie, messages, { assistantMessageId });
+  const conversationId = eventOfType(first.events, "meta")[0].conversationId;
+  assert.ok(doneEvent(first.events), first.raw);
+  clearRequestLog();
+
+  const second = await runCombo(cookie, messages, { conversationId, assistantMessageId });
+  assert.ok(doneEvent(second.events), second.raw);
+  assert.equal(fake.state.chatRequests.length, 1, "a duplicate turn costs one more provider request");
+
+  const stored = await api(`/api/conversations/${conversationId}`, { cookie });
+  assert.equal(stored.status, 200, stored.text);
+  const roles = stored.body.conversation.messages.map(message => message.role);
+  assert.deepEqual(roles, ["user", "assistant"], "a resend must not append the same answer a second time");
+  assert.equal(stored.body.conversation.messages.filter(message => message.messageId === assistantMessageId).length, 1);
+
+  const list = await api("/api/conversations", { cookie });
+  assert.equal(list.body.conversations.length, 1, "a resend must not open a second chat");
+});
+
+// The brief's concurrent-runs case for ONE account: two tabs, two prompts, one
+// quota, one availability counter. Each run keeps its own sequence and its own chat.
+test("two concurrent runs for one user stay independent and each answers once", async () => {
+  const { cookie } = await comboUser();
+  fake.state.set({
+    modelFailures: { [FAKE_MODELS[0]]: { status: 429, message: "Rate limit reached for requests." } },
+    modelDelayMs: { [FAKE_MODELS[1]]: 250 }
+  });
+  clearRequestLog();
+
+  const [alpha, beta] = await Promise.all([
+    runCombo(cookie, [{ role: "user", content: "Alpha question." }]),
+    runCombo(cookie, [{ role: "user", content: "Beta question." }])
+  ]);
+  const alphaDone = doneEvent(alpha.events);
+  const betaDone = doneEvent(beta.events);
+  assert.ok(alphaDone, alpha.raw);
+  assert.ok(betaDone, beta.raw);
+
+  assert.equal(alphaDone.conversationId !== betaDone.conversationId, true, "two runs cannot share one chat");
+  assert.equal(alphaDone.attemptedCount, 2);
+  assert.equal(betaDone.attemptedCount, 2);
+  assert.deepEqual(alphaDone.attempts.map(entry => entry.status), ["failed", "succeeded"]);
+  assert.deepEqual(betaDone.attempts.map(entry => entry.status), ["failed", "succeeded"]);
+  assert.equal(fake.state.chatRequests.length, 4, "two failover runs cost four requests, no more");
+  for (const request of fake.state.chatRequests) {
+    assert.equal(
+      request.body.messages.at(-1).content === "Alpha question." ||
+        request.body.messages.at(-1).content === "Beta question.",
+      true,
+      "a run sent another run's prompt"
+    );
+  }
+  for (const run of [alpha, beta]) {
+    assert.equal(eventOfType(run.events, "model").filter(entry => entry.status === "finished").length, 1);
+    assert.equal(run.events.filter(event => event.type === "done").length, 1);
+    assert.equal(deltaText(run.events), `ANSWER:${FAKE_MODELS[1]}`);
+  }
+
+  const history = await api("/api/conversations", { cookie });
+  assert.equal(history.body.conversations.length, 2);
+});
+
+// Requirements 2, 3 and 8 share one resource: the account's in-flight slot. Every
+// way a run can end has to give it back, or the next request is refused forever.
+test("every Combo exit returns the account's in-flight slot", async () => {
+  const { cookie, email } = await comboUser();
+  const user = await User.findOne({ email }).lean();
+
+  clearRequestLog();
+  const success = await runCombo(cookie);
+  assert.ok(doneEvent(success.events), success.raw);
+  await slotReleased(user._id, "a successful run left its in-flight slot held");
+
+  fake.state.set({ modelFailures: { [FAKE_MODELS[0]]: { status: 403, message: "Access denied for this key." } } });
+  clearRequestLog();
+  const stopped = await runCombo(cookie);
+  assert.equal(errorEvent(stopped.events).code, "non_retryable_failure", stopped.raw);
+  await slotReleased(user._id, "a stopped run left its in-flight slot held");
+
+  fake.state.set({
+    modelFailures: Object.fromEntries(FAKE_MODELS.map(model => [model, { status: 503, message: "Temporarily overloaded." }]))
+  });
+  clearRequestLog();
+  const exhausted = await runCombo(cookie);
+  assert.equal(errorEvent(exhausted.events).code, "all_models_failed", exhausted.raw);
+  await slotReleased(user._id, "an exhausted run left its in-flight slot held");
+
+  fake.state.set({ modelFailures: {} });
+  clearRequestLog();
+  const recovered = await runCombo(cookie);
+  assert.ok(doneEvent(recovered.events), recovered.raw);
+  await slotReleased(user._id, "the run after exhaustion left its in-flight slot held");
+});
+
+// The same invariant on the path no client can see: the history read that runs
+// after the SSE headers are already on the wire.
+test("a history read that fails mid-handoff releases the slot and answers the client", async () => {
+  const { cookie, email } = await comboUser();
+  const user = await User.findOne({ email }).lean();
+  const conversationId = String(new mongoose.Types.ObjectId());
+  const original = Conversation.findOne;
+  Conversation.findOne = () => ({ select: () => Promise.reject(new Error("simulated history read failure")) });
+
+  let run;
+  try {
+    clearRequestLog();
+    run = await runCombo(cookie, [{ role: "user", content: "Explain recursion briefly." }], { conversationId });
+  } finally {
+    Conversation.findOne = original;
+  }
+
+  const error = errorEvent(run.events);
+  assert.ok(error, run.raw);
+  assert.equal(error.code, "combo_failed");
+  assert.equal(doneEvent(run.events), null);
+  assert.equal(eventOfType(run.events, "delta").length, 0);
+  await slotReleased(user._id, "a failed hand-off left the account's in-flight slot held forever");
+
+  clearRequestLog();
+  const recovered = await runCombo(cookie, [{ role: "user", content: "Explain recursion briefly." }], { conversationId });
+  assert.ok(doneEvent(recovered.events), recovered.raw);
+});
+
+// Requirements 4, 6 and 8 together, on the path the chat screen actually uses: the
+// answer comes from a later model, and the client must still reload exactly one
+// message under the id it already drew.
+test("a failover answer is stored under the client's message id and reports one winner", async () => {
+  const { cookie } = await comboUser({ id: "combo-f", name: "Combo F", models: FAKE_MODELS });
+  const assistantMessageId = String(new mongoose.Types.ObjectId());
+  fake.state.set({
+    modelFailures: {
+      [FAKE_MODELS[0]]: { status: 429, message: "Rate limit reached for requests." },
+      [FAKE_MODELS[1]]: { status: 503, message: "The service is temporarily overloaded." }
+    }
+  });
+  clearRequestLog();
+
+  const run = await runCombo(cookie, [{ role: "user", content: "Explain recursion briefly." }], { assistantMessageId });
+  const done = doneEvent(run.events);
+  assert.ok(done, run.raw);
+  assert.equal(done.attemptedCount, 3);
+  assert.equal(done.switches.length, 2);
+  assert.equal(done.finalModel.model, FAKE_MODELS[2]);
+  assert.equal(done.attempts.filter(entry => entry.status === "succeeded").length, 1, "one run answers once");
+  assert.equal(done.singleModel, false);
+
+  const stored = await api(`/api/conversations/${done.conversationId}`, { cookie });
+  assert.equal(stored.status, 200, stored.text);
+  assert.deepEqual(
+    stored.body.conversation.messages.map(message => [message.role, message.content]),
+    [["user", "Explain recursion briefly."], ["assistant", `ANSWER:${FAKE_MODELS[2]}`]]
+  );
+  assert.equal(stored.body.conversation.messages[1].messageId, assistantMessageId);
+});
+
+// Combo reads the whole answer before it sends any of it, so a client that
+// disconnects during delivery is disconnecting from work the account has
+// already paid for. These two runs hold the route to that: the answer is in the
+// history by the time the first delta leaves the server.
+const LONG_COMBO_ANSWER = `ANSWER:${"x".repeat(20000)}`;
+
+function comboStream(cookie, messages) {
+  const controller = new AbortController();
+  return fetch(`${baseURL}/api/combo/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream", Cookie: cookie },
+    body: JSON.stringify({ messages }),
+    signal: controller.signal
+  }).then(async response => {
+    const decoder = new TextDecoder();
+    const reader = response.body.getReader();
+    return {
+      controller,
+      reader,
+      async until(wanted) {
+        let raw = "";
+        while (!wanted(raw)) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          raw += decoder.decode(value, { stream: true });
+        }
+        return raw;
+      }
+    };
+  });
+}
+
+async function longAnswerRun(cookie, messages) {
+  const stream = await comboStream(cookie, messages);
+  const raw = await stream.until(text => text.includes('"type":"delta"'));
+  const meta = parseEvents(raw).find(event => event.type === "meta");
+  assert.ok(meta, `the run must announce itself before it delivers: ${raw.slice(0, 200)}`);
+  return { stream, meta };
+}
+
+test("a completed answer is in the history before its first delta reaches the client", async () => {
+  const { cookie, email } = await comboUser();
+  const user = await User.findOne({ email }).lean();
+  fake.state.set({ chatResponder: () => LONG_COMBO_ANSWER });
+  clearRequestLog();
+
+  const { stream, meta } = await longAnswerRun(cookie, [{ role: "user", content: "Write at length." }]);
+  const stored = await api(`/api/conversations/${meta.conversationId}`, { cookie });
+  assert.equal(stored.status, 200, "delivery started before the answer was durable");
+  const assistants = stored.body.conversation.messages.filter(message => message.role === "assistant");
+  assert.equal(assistants.length, 1);
+  assert.equal(assistants[0].content, LONG_COMBO_ANSWER);
+
+  stream.controller.abort();
+  await stream.reader.cancel().catch(() => {});
+  await slotReleased(user._id, "an abandoned delivery left its in-flight slot held");
+});
+
+test("a client that stops mid-delivery keeps the whole answer it already paid for", async () => {
+  const { cookie, email } = await comboUser();
+  const user = await User.findOne({ email }).lean();
+  fake.state.set({ chatResponder: () => LONG_COMBO_ANSWER });
+  clearRequestLog();
+
+  const { stream, meta } = await longAnswerRun(cookie, [{ role: "user", content: "Write at length." }]);
+  stream.controller.abort();
+  await slotReleased(user._id, "a stopped delivery left its in-flight slot held");
+
+  const stored = await api(`/api/conversations/${meta.conversationId}`, { cookie });
+  assert.equal(stored.status, 200, "stopping delivery discarded the finished answer");
+  assert.deepEqual(
+    stored.body.conversation.messages.map(message => message.role),
+    ["user", "assistant"]
+  );
+  assert.equal(
+    stored.body.conversation.messages.find(message => message.role === "assistant").content,
+    LONG_COMBO_ANSWER
+  );
+  await stream.reader.cancel().catch(() => {});
+});
+// --- The selection limit is 1000, and the run depth is still 32 ------------
+
+test("a thousand models can be selected and saved", async () => {
+  fake.state.reset();
+  const { cookie } = await signupUser();
+  // A provider holds at most 500 model ids of its own, so the library is built
+  // from four of them. That limit is the provider setting's, not the Combo
+  // selection's, and it is left exactly as it is.
+  const providers = Array.from({ length: 4 }, (_, index) => ({
+    id: `bulk-${index}`,
+    name: `Bulk ${index}`,
+    models: Array.from({ length: 250 }, (_, position) => `bulk-model-${index}-${position}`)
+  }));
+  for (const provider of providers) await saveProvider(cookie, provider);
+
+  const { catalog } = await comboState(cookie);
+  const selected = providers.flatMap(provider => modelsFor(catalog, provider.id, provider.models));
+  assert.equal(selected.length, 1000, "the catalogue really holds a thousand models");
+
+  const saved = await api("/api/combo", { method: "PUT", cookie, body: { selected } });
+  assert.equal(saved.status, 200, saved.text);
+  assert.equal(saved.body.config.selected.length, 1000, "every model was saved");
+  assert.equal(saved.body.message, undefined, "the save was not refused with a limit message");
+
+  // The selection survives a reload: it lives on the server, not in the page.
+  const restored = await comboState(cookie);
+  assert.equal(restored.config.selected.length, 1000);
+
+  // A model that is not in the catalogue is still refused, because it is not
+  // there to run - not because of how many models were chosen.
+  const unknown = await api("/api/combo", {
+    method: "PUT",
+    cookie,
+    body: { selected: [...selected, { ...selected[0], model: "not-in-the-catalogue" }] }
+  });
+  assert.equal(unknown.status, 400, unknown.text);
+  assert.match(unknown.body.message, /no longer available/);
+});
+
+test("the selection has no model count to reach", async () => {
+  fake.state.reset();
+  const { cookie } = await signupUser();
+  const providers = Array.from({ length: 8 }, (_, index) => ({
+    id: `big-${index}`,
+    name: `Big ${index}`,
+    models: Array.from({ length: 500 }, (_, position) => `big-model-${index}-${position}`)
+  }));
+  for (const provider of providers) await saveProvider(cookie, provider);
+
+  const { catalog } = await comboState(cookie);
+  const selected = providers.flatMap(provider => modelsFor(catalog, provider.id, provider.models));
+  assert.equal(selected.length, 4000, "the library really holds four thousand models");
+
+  const saved = await api("/api/combo", { method: "PUT", cookie, body: { selected } });
+  assert.equal(saved.status, 200, saved.text);
+  assert.equal(saved.body.config.selected.length, 4000, "four thousand models were saved whole");
+
+  // And they come back whole after a reload.
+  const restored = await comboState(cookie);
+  assert.equal(restored.config.selected.length, 4000);
+  assert.deepEqual(
+    restored.config.selected.map(entry => entry.key),
+    selected.map(entry => entry.key),
+    "the order and the identity of every model survive"
+  );
+  assert.ok(
+    restored.config.selected.every(entry => entry.configId && entry.providerId && entry.model),
+    "no model lost its provider, configuration or model id"
+  );
+});
+
+test("availability covers every model in the library, not only the first batch", async () => {
+  fake.state.reset();
+  const { cookie } = await signupUser();
+  const models = Array.from({ length: 40 }, (_, index) => `wide-model-${index}`);
+  await saveProvider(cookie, { id: "wide", name: "Wide", models });
+  const { catalog } = await comboState(cookie);
+  const selected = modelsFor(catalog, "wide", models);
+  await selectModels(cookie, selected);
+
+  const check = await api("/api/combo/availability", { method: "POST", cookie, body: { force: true } });
+  assert.equal(check.status, 200, check.text);
+  assert.equal(check.body.models.length, 40, "every selected model was checked");
+  for (const entry of check.body.models) {
+    assert.notEqual(entry.status, "unknown", "a checked model is never left unchecked");
+  }
+});
+
+test("availability reuses a fresh cached result instead of asking the provider again", async () => {
+  fake.state.reset();
+  const { cookie } = await signupUser();
+  await saveProvider(cookie, { id: "cache", name: "Cache", models: [FAKE_MODELS[0]] });
+  const { catalog } = await comboState(cookie);
+  const selected = modelsFor(catalog, "cache", [FAKE_MODELS[0]]);
+  await selectModels(cookie, selected);
+
+  const first = await api("/api/combo/availability", { method: "POST", cookie, body: { force: true } });
+  assert.equal(first.status, 200, first.text);
+  const probesAfterFirst = fake.state.chatRequests.length;
+  assert.ok(probesAfterFirst > 0, "the first check really asked the provider");
+
+  const second = await api("/api/combo/availability", { method: "POST", cookie, body: {} });
+  assert.equal(second.status, 200, second.text);
+  assert.equal(fake.state.chatRequests.length, probesAfterFirst, "a fresh cached result is not probed again");
+});
+
+test("availability can check a model the user has not selected", async () => {
+  fake.state.reset();
+  const { cookie } = await signupUser();
+  await saveProvider(cookie, { id: "lib", name: "Lib", models: [FAKE_MODELS[0], FAKE_MODELS[1]] });
+  const { catalog } = await comboState(cookie);
+  const [first, second] = modelsFor(catalog, "lib", [FAKE_MODELS[0], FAKE_MODELS[1]]);
+  await selectModels(cookie, [first]);
+
+  const check = await api("/api/combo/availability", {
+    method: "POST",
+    cookie,
+    body: { force: true, keys: [second.key] }
+  });
+  assert.equal(check.status, 200, check.text);
+  const statuses = Object.fromEntries(check.body.models.map(entry => [entry.key, entry.status]));
+  assert.equal(statuses[second.key], "working", "the whole library can be checked, selected or not");
+
+  // Checking a model never changes what is selected.
+  const restored = await comboState(cookie);
+  assert.equal(restored.config.selected.length, 1);
 });

@@ -223,20 +223,23 @@ export async function recordClarificationExchange(task, row) {
   ].filter(entry => entry.messageId && entry.content);
   if (pairs.length === 0) return true;
 
-  const conversation = await Conversation.findOne({ _id: task.conversationId, userId: task.userId })
-    .select("messages.messageId")
-    .lean();
+  const conversation = await Conversation.exists({ _id: task.conversationId, userId: task.userId });
   if (!conversation) return false;
-  const present = new Set((conversation.messages || []).map(message => String(message.messageId || "")));
-  const missing = pairs.filter(entry => !present.has(entry.messageId));
-  if (missing.length === 0) return true;
 
-  // Bounded the way a conversation is bounded everywhere else: the oldest rows
-  // fall off the front rather than the array growing without end.
-  await Conversation.updateOne(
-    { _id: task.conversationId, userId: task.userId },
-    { $push: { messages: { $each: missing, $slice: -CONVERSATION_MESSAGE_CAP } } }
-  );
+  // The read-then-push version of this write had a narrow but real race: two
+  // answer requests could both observe the same missing pair and both append it.
+  // Claim each message id atomically instead. A losing writer is already done for
+  // that row, while the winner preserves the bounded conversation history.
+  for (const entry of pairs) {
+    await Conversation.updateOne(
+      {
+        _id: task.conversationId,
+        userId: task.userId,
+        "messages.messageId": { $ne: entry.messageId }
+      },
+      { $push: { messages: { $each: [entry], $slice: -CONVERSATION_MESSAGE_CAP } } }
+    );
+  }
   return true;
 }
 

@@ -19,7 +19,16 @@ const artifactRefSchema = new mongoose.Schema({
 const messageSchema = new mongoose.Schema({
   messageId: { type: String, maxlength: 80 },
   role: { type: String, enum: ["user", "assistant"], required: true },
-  content: { type: String, default: "", maxlength: 100000 },
+  content: {
+    type: String,
+    default: "",
+    validate: {
+      validator(value) {
+        return value == null || value.length <= (this.role === "user" ? 2_000_000 : 100_000);
+      },
+      message: "Message content exceeds the storage limit."
+    }
+  },
   status: { type: String, enum: ["completed", "interrupted", "failed"], default: "completed" },
   // Machine-readable reason for a turn that did not complete, so a reloaded
   // chat can show the same card the user saw live.

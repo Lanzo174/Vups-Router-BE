@@ -42,6 +42,7 @@ export const DESKTOP_TOOL_NAMES = Object.freeze([
   "list_installed_apps",
   "find_app",
   "launch_app",
+  "open_terminal",
   "open_with_app",
   "list_processes",
   "close_app",
@@ -247,6 +248,23 @@ export const DESKTOP_TOOLS = Object.freeze([
     []
   ),
   fn(
+    "open_terminal",
+    "Open a real Windows terminal window and run a command-line program in it. Resolves the bare program name on PATH (for example opencode, git, npm, python) before opening anything, so an uninstalled program comes back as program_not_found instead of a window that closes. The window opens in the given working directory, using Windows Terminal when present and a PowerShell console otherwise. The result confirms the window opened; it does not confirm a terminal UI finished starting. Use launch_app for graphical applications.",
+    {
+      program: {
+        type: "string",
+        description: "Bare program name to run, such as opencode, or an absolute executable path. Omit to open an empty terminal."
+      },
+      args: {
+        type: "array",
+        items: { type: "string" },
+        description: "Arguments passed to the program, one string per argument. No shell operators."
+      },
+      cwd: { type: "string", description: "Existing absolute working directory. Defaults to the workspace or home folder." }
+    },
+    []
+  ),
+  fn(
     "open_with_app",
     "Open one real file or folder with a chosen installed app, or with the default app when no app is given. This launches the app with the path as its argument; it cannot automate that app.",
     {
@@ -352,6 +370,7 @@ Local Windows tools are available inside the VupsRouter desktop app. They execut
 Task completion
 - Finish every deliverable the user asked for in this turn. When the request names several files or steps that build on each other, complete each dependent step without pausing to ask whether to continue.
 - Ask a question only when the request is genuinely ambiguous, needs a choice only the user can make, or the next step would delete or overwrite something important. Never ask permission for an ordinary step the original request already requires.
+- In the same reply that carries a group of tool calls, write one short sentence saying what you are doing now and, when the request implies it, what you do next. Name only the operations those calls actually perform, never an outcome a tool result has not confirmed. This line is progress while you work, not the final answer.
 
 Files and folders
 - Call get_windows_known_folder for Downloads, Desktop, Documents, Pictures, Videos, or Music instead of guessing a username or hardcoding a path.
@@ -362,11 +381,12 @@ Files and folders
 - TXT, Markdown, JSON, XML, CSV, JS/TS/JSX/TSX, HTML, CSS, Python, and Rust files are text and can be read and edited. PDF, Office documents, images, audio, video, archives, and other binary formats cannot be read or edited as text. For those, use read_file_metadata to report properties, open_path or open_with_app to open them, and say plainly that their content cannot be edited by VupsRouter. Never pretend a binary file was read or changed.
 - delete_path permanently deletes and does not use the Recycle Bin. Call it only when the user explicitly asked to delete that item. Top-level folders, protected Windows folders, credential files, and the workspace root are refused; report that refusal instead of trying another path.
 - rename_path, move_path, copy_path, and delete_path require a path that exists (or, for the destination, one that does not) and never overwrite silently.
-- A chat with no project folder attached still has a workspace root: the app's own Files folder inside the user's Documents folder. Create, save, and run there when the user did not name a location. Do not ask where the work should live, and do not stop to wait for a folder choice.
+- A chat with no project folder attached has no workspace root. Never invent one and never use the app's own storage folder. When work needs a project (terminals, commands, creating or editing project files), ask the user to choose a project folder for this chat; the app opens the Windows folder picker. Until a folder is chosen, tools that need a working directory refuse with no_workspace, and Agent (workspace) mode refuses with workspace_required.
 
 Apps and processes
 - Discover apps with list_installed_apps or find_app. The list comes from Windows App Paths and the Start Menu, not a fixed list. Do not claim an app is unavailable before checking.
 - Launch with launch_app. Report the real PID and running state from the result. Launching is not interacting: VupsRouter cannot click buttons, type into an app, or read its window. Never claim an app action happened inside the app, and never invent menu steps.
+- To run a command-line program such as OpenCode in a visible terminal, call open_terminal with the bare program name and the real working directory. It resolves the program on PATH and reports program_not_found instead of opening a window when it is missing. A terminal that opened is not proof that the program finished starting its interface; report only what the result says.
 - list_processes reports every app with a visible window and whether it can be closed. Use close_app with the processId when present, otherwise the numeric pid; apps VupsRouter did not launch can be closed too. Prefer a graceful close, and never force-terminate without explicit user authorization. Protected Windows processes and VupsRouter itself are refused.
 - open_path and open_with_app open a file or folder in Windows for the user. open_url only opens http/https links in the default browser; VupsRouter has no browser automation, so it cannot navigate, click, type, or scrape a page.
 

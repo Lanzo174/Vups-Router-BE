@@ -86,12 +86,18 @@ test("the SSE writer never writes to a closed response", () => {
   assert.deepEqual(res.chunks, []);
 });
 
-test("the standard chat route declares clientAborted in its own scope", () => {
+test("the standard chat turn declares clientAborted in its own scope", () => {
   const source = readFileSync(new URL("./routes/chat.js", import.meta.url), "utf8");
   const standardStart = source.indexOf('router.post("/", requireAuth');
   assert.ok(standardStart > 0, "standard chat route must exist");
-  const standardRoute = source.slice(standardStart);
-  assert.match(standardRoute, /let clientAborted = false;/);
+  // The route hands the turn to runChatTurn, so the flag belongs to that
+  // function's scope. A module-level one would be shared with the other
+  // streaming route, which is the defect this guards against.
+  assert.match(source.slice(standardStart), /runChatTurn\(req, res, next\)/);
+  const turnStart = source.indexOf("async function runChatTurn(");
+  assert.ok(turnStart > 0 && turnStart < standardStart, "runChatTurn must own the standard route's turn");
+  assert.match(source.slice(turnStart, standardStart), /let clientAborted = false;/);
+  assert.doesNotMatch(source, /^let clientAborted/m);
 });
 
 test("neither streaming route sends an error event for a save failure", () => {

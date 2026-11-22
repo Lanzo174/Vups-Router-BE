@@ -8,8 +8,22 @@ export const MAX_PROGRESS_EVENTS = 80;
 export const MAX_PROGRESS_MESSAGE_CHARS = 180;
 export const MAX_PROGRESS_PATH_CHARS = 200;
 export const PROGRESS_STATUSES = Object.freeze(["running", "completed", "failed", "cancelled"]);
-export const PROGRESS_PHASES = Object.freeze(["task", "tool", "provider", "answer"]);
-
+// The vocabulary the durable log holds. `command` is the outcome of a real shell
+// operation, `model` is what the model said while working, and `skill` is an
+// instruction file that really arrived — all three are emitted by
+// src/taskEvents.js, so the list has to name them. `approval` is a permission
+// decision the Windows app reported about itself; the server records that it
+// happened and never runs, grants or refuses anything because of it.
+export const PROGRESS_PHASES = Object.freeze([
+  "task",
+  "tool",
+  "command",
+  "provider",
+  "model",
+  "answer",
+  "skill",
+  "approval"
+]);
 export const progressEventSchema = new mongoose.Schema({
   seq: { type: Number, required: true },
   at: { type: Date, default: Date.now },
@@ -21,9 +35,12 @@ export const progressEventSchema = new mongoose.Schema({
   code: { type: String, maxlength: 60, default: "" },
   callId: { type: String, maxlength: 120, default: "" },
   // Identity for the rows that are not a tool call — "this round asked the
-  // model". The app announces the same key before the round is even answered,
-  // so the waiting line and its recorded event are one line, not two.
-  key: { type: String, maxlength: 40, default: "" },
+  // model", "this permission request is waiting". The app announces the same
+  // key before the round is even answered, so the waiting line and its recorded
+  // event are one line, not two. A uuid-based approval id is 45 characters once
+  // prefixed, so the window has to hold it whole: a truncated key would let two
+  // different cards settle onto the same line.
+  key: { type: String, maxlength: 64, default: "" },
   // Which question this row announces. The progress log is a bounded window, so
   // the row is only ever a pointer: the question itself lives in the task's
   // clarifications and cannot be trimmed out of the app's view of it.
@@ -53,6 +70,12 @@ const taskRunSchema = new mongoose.Schema({
   lastUsedAt: { type: Number, default: Date.now },
   pending: { type: [pendingCallSchema], default: [] },
   events: { type: [progressEventSchema], default: [] },
+  // A permission decision is reported by the app between two model rounds,
+  // while a round may already be holding its own copy of `events`. These rows
+  // are appended with an atomic $push into a window a round never writes, and
+  // merged back into the timeline wherever the log is read, so a decision
+  // cannot be erased by a save that began before it arrived.
+  approvals: { type: [progressEventSchema], default: [] },
   expiresAt: { type: Date, required: true }
 }, { timestamps: true, versionKey: false });
 

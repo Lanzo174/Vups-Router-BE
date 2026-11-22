@@ -1,5 +1,9 @@
 import mongoose from "mongoose";
 
+// The client's reserved model ID for the Combo row. Older clients sent this ID
+// without the combo flag; the server must never mistake it for a saved model.
+export const COMBO_MODEL_ID = "vups-combo-apex";
+
 export const COMBO_SETTINGS_DEFAULTS = {
   maxWorkingModels: 4,
   autoAvailability: true,
@@ -10,12 +14,20 @@ export const COMBO_SETTINGS_DEFAULTS = {
   probeTimeoutMs: 20000
 };
 
-// A run may attempt every model the user selected: capping failover below the
-// selection size would strand a working model behind earlier rate-limited ones.
-export const COMBO_MAX_SELECTED_MODELS = 32;
+// How many working models may join one run. This is the execution depth and it
+// is deliberately much smaller than the selection: raising the selection must
+// never let a single run fan out across the whole library.
+export const COMBO_MAX_WORKING_MODELS = 32;
+
+// The selection and the availability cache live in one document, so the request
+// that carries them cannot be larger than the document it becomes. Mongo keeps
+// a document under 16 MB, and the body limit follows that ceiling rather than
+// an arbitrary model count. The selection itself has no model count to check:
+// the user may choose every model the account holds.
+export const COMBO_CONFIG_BODY_LIMIT = "16mb";
 
 const SETTINGS_LIMITS = {
-  maxWorkingModels: { min: 1, max: COMBO_MAX_SELECTED_MODELS },
+  maxWorkingModels: { min: 1, max: COMBO_MAX_WORKING_MODELS },
   healthTtlMs: { min: 15000, max: 1800000 },
   timeoutMs: { min: 5000, max: 300000 },
   retries: { min: 0, max: 2 },
@@ -58,7 +70,11 @@ export function sanitizeSelectedModel(input) {
     provider: text(input.provider, 80) || (kind === "shared" ? "Shared" : kind === "vups" ? "Vups" : "Provider"),
     providerType: text(input.providerType, 40),
     model,
-    label: text(input.label, 120) || model
+    label: text(input.label, 120) || model,
+    // What the model can actually do with a picture. `null` means the
+    // capability is not known, and an unknown model is never asked to read
+    // one.
+    vision: input.vision === true ? true : input.vision === false ? false : null
   };
 }
 
@@ -71,7 +87,6 @@ export function normalizeSelectedModels(input) {
     if (!descriptor || seen.has(descriptor.key)) continue;
     seen.add(descriptor.key);
     result.push(descriptor);
-    if (result.length >= COMBO_MAX_SELECTED_MODELS) break;
   }
   return result;
 }
@@ -102,7 +117,6 @@ export function normalizeAvailability(input) {
       retryable: typeof entry.retryable === "boolean" ? entry.retryable : null,
       providerUpdatedAt: text(entry.providerUpdatedAt, 40)
     });
-    if (result.length >= COMBO_MAX_SELECTED_MODELS * 2) break;
   }
   return result;
 }
@@ -115,11 +129,14 @@ const selectedModelSchema = new mongoose.Schema({
   provider: { type: String, default: "", maxlength: 80 },
   providerType: { type: String, default: "", maxlength: 40 },
   model: { type: String, required: true, maxlength: 200 },
-  label: { type: String, default: "", maxlength: 120 }
+  label: { type: String, default: "", maxlength: 120 },
+  // What the model can do with a picture. `null` means the capability is not
+  // known, and an unknown model is never asked to read one.
+  vision: { type: Boolean, default: null }
 }, { _id: false });
 
 const comboSettingsSchema = new mongoose.Schema({
-  maxWorkingModels: { type: Number, default: COMBO_SETTINGS_DEFAULTS.maxWorkingModels, min: 1, max: COMBO_MAX_SELECTED_MODELS },
+  maxWorkingModels: { type: Number, default: COMBO_SETTINGS_DEFAULTS.maxWorkingModels, min: 1, max: COMBO_MAX_WORKING_MODELS },
   autoAvailability: { type: Boolean, default: COMBO_SETTINGS_DEFAULTS.autoAvailability },
   healthTtlMs: { type: Number, default: COMBO_SETTINGS_DEFAULTS.healthTtlMs, min: 15000, max: 1800000 },
   timeoutMs: { type: Number, default: COMBO_SETTINGS_DEFAULTS.timeoutMs, min: 5000, max: 300000 },

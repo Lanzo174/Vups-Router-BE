@@ -2,10 +2,12 @@ import crypto from "node:crypto";
 import Task, {
   MAX_EVENT_MESSAGE_CHARS,
   MAX_TASK_DESCRIPTION_CHARS,
+  MAX_TASK_OUTPUT_CHARS,
   TASK_RETENTION_MS,
   newTaskId,
   validTaskId
 } from "./task.js";
+import { deleteTaskImages } from "./taskImage.js";
 import { appendRunEvents, progressText } from "./taskEvents.js";
 import {
   CLAIMABLE_STATES,
@@ -86,6 +88,7 @@ function mutableFields(task) {
     recovery: task.recovery || {},
     request: task.request || {},
     result: task.result || {},
+    output: task.output || {},
     steps: task.steps || 0,
     startedAt: task.startedAt || null,
     lastActivityAt: task.lastActivityAt || Date.now(),
@@ -96,12 +99,20 @@ function mutableFields(task) {
 
 async function writeTask(task, extra = {}) {
   // Only `transition` may end a task, and it carries its own state guard. These
-  // writers have none, so a holder whose in-memory copy predates a cancellation
-  // would otherwise write its own (empty) terminal fields back over the record —
-  // losing completedAt and expiresAt on a task that has already ended. History
-  // is not rewritable by whoever is still holding a stale copy.
+  // writers carry the claim: a holder whose lease was taken away — by a stop, a
+  // lapse or a cancellation — must not stamp its older copy of the record back
+  // over the one the new holder is writing, which is how a recovered run loses
+  // the restart count that says it was recovered. `claimedAt` fences the claim
+  // generation as well as the owner, because one process can re-claim a task it
+  // was stopped on and the owner string alone would still match.
+  const lease = task.lease || {};
   await Task.updateOne(
-    { taskId: task.taskId, state: { $nin: TERMINAL_STATES } },
+    {
+      taskId: task.taskId,
+      state: { $nin: TERMINAL_STATES },
+      "lease.owner": lease.owner || "",
+      "lease.claimedAt": lease.claimedAt ?? null
+    },
     { $set: { ...mutableFields(task), ...extra } }
   );
   return task;
@@ -117,20 +128,35 @@ export async function createTask({
   description,
   conversationId = "",
   request = {},
+  idempotencyKey = "",
   state = "queued",
-  stage = "queued"
+  stage = "queued",
+  // A caller that has already written something keyed to this id (the image
+  // rows of a chat submission) needs the record to land on that exact id.
+  taskId = newTaskId()
 }) {
-  const task = await Task.create({
-    taskId: newTaskId(),
-    userId,
-    conversationId: conversationId || "",
-    description: descriptionText(description),
-    state,
-    stage,
-    request,
-    lastActivityAt: Date.now()
-  });
-  return task.toObject();
+  try {
+    const task = await Task.create({
+      taskId,
+      userId,
+      conversationId: conversationId || "",
+      description: descriptionText(description),
+      state,
+      stage,
+      request,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      lastActivityAt: Date.now()
+    });
+    return task.toObject();
+  } catch (error) {
+    // Two submissions of one intent raced past the caller's read. The unique
+    // index refused the second, so the record the first one wrote is what this
+    // caller is handed — the work exists once however many times it was sent.
+    if (error?.code !== 11000 || !idempotencyKey) throw error;
+    const existing = await Task.findOne({ userId, idempotencyKey }).lean();
+    if (!existing) throw error;
+    return existing;
+  }
 }
 
 export async function loadTask({ taskId, userId }) {
@@ -156,6 +182,43 @@ export async function listTasks({ userId, states = [], limit = 50 } = {}) {
 
 export function countPlanStep(task, status) {
   return (task.plan || []).filter(step => step.status === status).length;
+}
+
+/**
+ * The live task behind each of these chats, newest first.
+ *
+ * A sidebar has to say which conversations are still working without reading
+ * every task in full, so this selects the few columns a status badge needs and
+ * keeps one row per chat. Ownership is the same query filter as every other
+ * read: another account's task cannot appear against this account's chat.
+ */
+export async function tasksForConversations({ userId, conversationIds = [] }) {
+  const ids = [...new Set(conversationIds.filter(Boolean).map(String))];
+  if (ids.length === 0) return new Map();
+  const tasks = await Task.find({ userId, conversationId: { $in: ids } })
+    .select("taskId conversationId state stage lastActivityAt")
+    .sort({ lastActivityAt: -1 })
+    .lean();
+  const byConversation = new Map();
+  for (const task of tasks) {
+    const current = byConversation.get(task.conversationId);
+    if (!current || (isTerminal(current.state) && !isTerminal(task.state))) {
+      byConversation.set(task.conversationId, task);
+    }
+  }
+  return byConversation;
+}
+
+/** What a chat row shows about its task. Null for a chat that has none. */
+export function conversationTaskState(task) {
+  if (!task) return null;
+  return {
+    taskId: task.taskId,
+    state: task.state,
+    stage: task.stage || "",
+    lastActivityAt: task.lastActivityAt || null,
+    done: isTerminal(task.state)
+  };
 }
 
 /**
@@ -207,6 +270,12 @@ export async function transition(task, to, { stage, event, events, settle, error
     if (fresh) Object.assign(task, fresh);
     throw new TaskStoppedError(task.taskId, fresh?.state || to);
   }
+  if (isTerminal(to)) {
+    // The run is over, so the pixels it was handed are nobody's to keep. The
+    // conversation holds the attachment metadata; the bytes were only ever on
+    // loan to the worker.
+    await deleteTaskImages(task.taskId).catch(() => {});
+  }
   return task;
 }
 
@@ -234,6 +303,31 @@ export async function setStage(task, stage, activeOperation = undefined) {
   task.stage = progressText(stage, 60);
   if (activeOperation !== undefined) task.activeOperation = activeOperation;
   return touch(task);
+}
+
+/**
+ * The answer so far, written while the model is still producing it.
+ *
+ * This is the one write that happens on a timer rather than on a phase change,
+ * so it carries the lease guard the other field writers do not need: a process
+ * that lost the task must not keep rewriting text into a conversation another
+ * worker now owns. It is a targeted `$set` for the same reason — a whole-record
+ * write here would stamp this holder's older copy of every other column back
+ * over the record thirty times a minute.
+ */
+export async function recordTaskOutput(task, { text, finishReason = "", owner }) {
+  const output = {
+    text: String(text ?? "").slice(0, MAX_TASK_OUTPUT_CHARS),
+    updatedAt: new Date(),
+    messageId: String(task.request?.assistantMessageId || ""),
+    finishReason: progressText(finishReason, 40)
+  };
+  const written = await Task.updateOne(
+    { taskId: task.taskId, "lease.owner": owner, state: { $nin: TERMINAL_STATES } },
+    { $set: { output, lastActivityAt: Date.now() } }
+  );
+  if (written.matchedCount === 1) task.output = output;
+  return written.matchedCount === 1;
 }
 
 export async function setPlan(task, steps) {
@@ -523,21 +617,37 @@ export async function reconcileInterruptedTasks({ now = new Date(), graceMs = 0 
       reconciledAt: now
     };
     task.lease = { owner: "", claimedAt: null, heartbeatAt: null, expiresAt: null };
-    await transition(task, "recovering", {
-      stage: "recovering",
-      settle: { provider: "cancelled", tool: "cancelled", answer: "cancelled" },
-      event: {
-        phase: "task",
-        status: "running",
-        key: "recovering",
-        message: progressText(
-          `The task was interrupted while ${task.recovery.stateBeforeInterruption}. Resuming it from its last safe point.`
-        )
-      }
-    });
-    recovered.push({ taskId: task.taskId, state: task.state, restarts: task.recovery.restarts });
+    try {
+      await transition(task, "recovering", {
+        stage: "recovering",
+        settle: { provider: "cancelled", tool: "cancelled", answer: "cancelled" },
+        event: {
+          phase: "task",
+          status: "running",
+          key: "recovering",
+          message: progressText(
+            `The task was interrupted while ${task.recovery.stateBeforeInterruption}. Resuming it from its last safe point.`
+          )
+        }
+      });
+      recovered.push({ taskId: task.taskId, state: task.state, restarts: task.recovery.restarts });
+    } catch (error) {
+      // A single bad row (e.g. an illegal transition or a concurrent writer)
+      // must not abort the whole reconciliation pass. Skip and continue.
+      continue;
+    }
   }
   return recovered;
+}
+
+/** The answer as it stands, for the one chat that is reading this run. */
+export function taskOutput(task) {
+  return {
+    text: String(task.output?.text || ""),
+    updatedAt: task.output?.updatedAt || null,
+    messageId: task.output?.messageId || task.request?.assistantMessageId || "",
+    finishReason: task.output?.finishReason || ""
+  };
 }
 
 export function taskSummary(task) {
@@ -547,6 +657,10 @@ export function taskSummary(task) {
     stage: task.stage || "",
     description: task.description || "",
     conversationId: task.conversationId || null,
+    // The two conversation rows this run owns, so a chat can render the turn it
+    // is watching without reading the conversation first.
+    userMessageId: task.request?.userMessageId || "",
+    assistantMessageId: task.request?.assistantMessageId || "",
     createdAt: task.createdAt || null,
     startedAt: task.startedAt || null,
     lastActivityAt: task.lastActivityAt || null,
@@ -584,6 +698,14 @@ export function taskSummary(task) {
       providerStatus: task.error?.providerStatus ?? null
     },
     waitingOn: waitingOn(task),
+    // How much answer exists, without the answer: a list of fifty chats must not
+    // carry fifty transcripts. The detail and the replay carry the text itself.
+    output: {
+      chars: String(task.output?.text || "").length,
+      updatedAt: task.output?.updatedAt || null,
+      messageId: task.output?.messageId || task.request?.assistantMessageId || "",
+      finishReason: task.output?.finishReason || ""
+    },
     // How the work reached a runner. Empty means nothing was ever sent, which is the ordinary
     // single-service case and not a fault.
     dispatch: {
@@ -599,6 +721,7 @@ export function taskDetail(task, { events = true, eventLimit = 200 } = {}) {
   const log = (task.events || []).slice(-eventLimit);
   return {
     ...summary,
+    output: taskOutput(task),
     activeOperation: task.activeOperation || { kind: "none" },
     modelRequests: (task.modelRequests || []).map(row => ({
       requestId: row.requestId,
@@ -634,9 +757,19 @@ function waitingOn(task) {
 
 export function taskEventsAfter(task, after = 0) {
   const since = Number.isFinite(Number(after)) ? Number(after) : 0;
-  const log = (task.events || []).filter(event => Number(event.seq) > since);
-  const last = (task.events || []).slice(-1)[0];
-  return { events: log, lastSeq: last?.seq || 0 };
+  const retained = task.events || [];
+  const log = retained.filter(event => Number(event.seq) > since);
+  const last = retained.slice(-1)[0];
+  const firstSeq = retained.length > 0 ? Number(retained[0].seq) || 0 : 0;
+  return {
+    events: log,
+    lastSeq: last?.seq || 0,
+    firstSeq,
+    // The window is bounded, so a cursor below its first row asked for rows that
+    // no longer exist. Saying so is what lets a client reconcile against the
+    // record instead of reading a skipped log as a continuous one.
+    gap: retained.length > 0 && since + 1 < firstSeq
+  };
 }
 
 export { Task, TaskStateError };

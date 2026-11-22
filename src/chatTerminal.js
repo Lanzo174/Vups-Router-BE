@@ -36,7 +36,8 @@ export function resolveTerminalEvent({
 
 /** Writes one SSE data event, refusing anything after a terminal event. */
 export function writeSseEvent(res, payload) {
-  if (!res || res.writableEnded) return false;
+  // A turn may outlive its socket, so there may be nobody left to write to.
+  if (!res || res.writableEnded || res.destroyed) return false;
   if (res[TERMINAL_EVENT]) return false;
   const type = payload?.type;
   if (isTerminalEventType(type)) res[TERMINAL_EVENT] = type;

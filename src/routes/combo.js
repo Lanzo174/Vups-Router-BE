@@ -2,12 +2,11 @@ import { Router } from "express";
 import mongoose from "mongoose";
 import connectToDatabase from "../db.js";
 import Conversation from "../conversation.js";
-import { chatRateLimiter, requireAuth, settingsRateLimiter } from "../middleware.js";
+import { chatRateLimiter, modelCheckRateLimiter, requireAuth, settingsRateLimiter } from "../middleware.js";
 import { acquireSlot, consumeDailyQuota, releaseSlot, UsageError } from "../usage.js";
 import { saveWarningFor, writeSseEvent } from "../chatTerminal.js";
 import { parseMessageId, persistConversation } from "./chat.js";
 import ComboConfig, {
-  COMBO_MAX_SELECTED_MODELS,
   comboConfigForUser,
   comboModelKey,
   normalizeComboSettings,
@@ -21,6 +20,15 @@ import { COMBO_EXECUTION, ComboError, runComboChat } from "../comboOrchestrator.
 const router = Router();
 
 router.use(requireAuth);
+
+// Mongo refuses a document over 16 MB. That is a byte ceiling, not a model
+// count, and the user is told it in those terms rather than being given a
+// made-up number of models.
+function isDocumentTooLarge(error) {
+  const code = String(error?.code || "");
+  const message = String(error?.message || "");
+  return code === "BSONObjectTooLarge" || code === 10334 || /too large|exceeds maximum/i.test(message);
+}
 
 const COMBO_SSE_HEARTBEAT_MS = 15000;
 const MAX_COMBO_MESSAGES = 40;
@@ -73,9 +81,6 @@ function validateMessages(input) {
 
 function canonicalSelection(input, catalog) {
   if (!Array.isArray(input)) return { error: "Selected models must be a list." };
-  if (input.length > COMBO_MAX_SELECTED_MODELS) {
-    return { error: `Vups Combo AI supports up to ${COMBO_MAX_SELECTED_MODELS} selected models.` };
-  }
   const byKey = new Map(catalog.models.map(model => [model.key, model]));
   const selected = [];
   const seen = new Set();
@@ -88,8 +93,22 @@ function canonicalSelection(input, catalog) {
     }
     if (seen.has(canonical.key)) continue;
     seen.add(canonical.key);
-    const { available, sharedStatus, vision, group, ...descriptor } = canonical;
-    selected.push(descriptor);
+    const { available, sharedStatus, group, ...descriptor } = canonical;
+    // What the model can do with a picture. The catalogue knows it for the
+    // models it can vouch for; when it cannot, the account's own knowledge
+    // (which came from the provider's own model list) is kept. An unknown
+    // model stays unknown, and an unknown model is never asked to read one.
+    const vision =
+      canonical.vision === true
+        ? true
+        : canonical.vision === false
+          ? false
+          : raw.vision === true
+            ? true
+            : raw.vision === false
+              ? false
+              : null;
+    selected.push({ ...descriptor, vision });
   }
   return { selected };
 }
@@ -97,9 +116,15 @@ function canonicalSelection(input, catalog) {
 router.get("/", settingsRateLimiter, async (req, res, next) => {
   try {
     await connectToDatabase();
+    // A client may ask for one page of a large catalogue. Without these the
+    // whole catalogue is sent, exactly as before.
+    const offset = Number(req.query?.offset) || 0;
+    const limit = Number(req.query?.limit) || 0;
+    const query = typeof req.query?.q === "string" ? req.query.q : "";
+    const provider = typeof req.query?.provider === "string" ? req.query.provider : "";
     const [config, catalog] = await Promise.all([
       comboConfigForUser(req.userId),
-      comboCatalogForUser(req.userId)
+      comboCatalogForUser(req.userId, { offset, limit, query, provider })
     ]);
     return res.json({ config: publicComboConfig(config), catalog });
   } catch (error) {
@@ -140,19 +165,45 @@ router.put("/", settingsRateLimiter, async (req, res, next) => {
     );
     return res.json({ config: publicComboConfig(config), catalog });
   } catch (error) {
+    // A selection can be as large as the account's whole library. The only
+    // ceiling left is the size of the document that holds it, and when that is
+    // reached the user is told so plainly instead of losing models quietly.
+    if (isDocumentTooLarge(error)) {
+      return res.status(413).json({
+        message: "This selection is larger than a single saved configuration can hold. Select fewer models, or split them across configurations.",
+        code: "selection_too_large"
+      });
+    }
     return next(error);
   }
 });
 
-router.post("/availability", chatRateLimiter, async (req, res, next) => {
+router.post("/availability", modelCheckRateLimiter, async (req, res, next) => {
   try {
     await connectToDatabase();
     const config = await comboConfigForUser(req.userId);
-    if (!config.selected || config.selected.length === 0) return res.json({ models: [], checkedAt: null });
-    const keys = Array.isArray(req.body?.keys) && req.body.keys.length > 0
+    const requested = Array.isArray(req.body?.keys) && req.body.keys.length > 0
       ? new Set(req.body.keys.map(key => String(key)).filter(Boolean))
       : null;
-    const descriptors = keys ? config.selected.filter(model => keys.has(model.key)) : config.selected;
+    // A key may name a model the user has not selected: the library is the
+    // whole catalogue, and Test All checks models that are not selected yet.
+    // Without a key list the check stays on the selection, exactly as before.
+    const pool = new Map();
+    for (const model of Array.isArray(config.selected) ? config.selected : []) pool.set(model.key, model);
+    if (requested) {
+      const catalog = await comboCatalogForUser(req.userId);
+      for (const model of catalog.models) {
+        if (pool.has(model.key) || !requested.has(model.key)) continue;
+        const canonical = descriptorFromCatalog(catalog, model.key);
+        if (!canonical) continue;
+        const { available, sharedStatus, vision, group, ...descriptor } = canonical;
+        pool.set(descriptor.key, descriptor);
+      }
+    }
+    const descriptors = requested
+      ? [...pool.values()].filter(model => requested.has(model.key))
+      : [...pool.values()];
+    if (!descriptors.length) return res.json({ models: [], checkedAt: null });
     const controller = new AbortController();
     res.on("close", () => {
       if (!res.writableEnded) controller.abort();
@@ -180,7 +231,7 @@ router.post("/availability", chatRateLimiter, async (req, res, next) => {
 // put two live requests on the same provider or race two availability writes.
 const modelTests = new Map();
 
-router.post("/test", chatRateLimiter, async (req, res, next) => {
+router.post("/test", modelCheckRateLimiter, async (req, res, next) => {
   try {
     await connectToDatabase();
     const key = typeof req.body?.key === "string" ? req.body.key.trim() : "";
@@ -273,6 +324,17 @@ router.post("/chat", chatRateLimiter, async (req, res, next) => {
       throw error;
     }
 
+    const controller = new AbortController();
+    let clientAborted = false;
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        clientAborted = true;
+        controller.abort();
+      }
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      releaseSlot(req.userId);
+    });
+
     res.status(200);
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -286,17 +348,6 @@ router.post("/chat", chatRateLimiter, async (req, res, next) => {
 
     const assistantMessageId = parseMessageId(req.body?.assistantMessageId) || String(new mongoose.Types.ObjectId());
     const prospectiveId = await prospectiveConversationId(req.userId, req.body?.conversationId);
-
-    const controller = new AbortController();
-    let clientAborted = false;
-    res.on("close", () => {
-      if (!res.writableEnded) {
-        clientAborted = true;
-        controller.abort();
-      }
-      if (heartbeatTimer) clearInterval(heartbeatTimer);
-      releaseSlot(req.userId);
-    });
 
     sendEvent(res, {
       type: "meta",
@@ -312,19 +363,14 @@ router.post("/chat", chatRateLimiter, async (req, res, next) => {
       signal: controller.signal,
       onEvent: event => sendEvent(res, event)
     });
-    if (controller.signal.aborted || clientAborted) return;
-
     const text = result.finalText;
-    for (let index = 0; index < text.length; index += 160) {
-      if (controller.signal.aborted) return;
-      sendEvent(res, { type: "delta", content: text.slice(index, index + 160) });
-      await new Promise(resolve => setImmediate(resolve));
-    }
-    if (controller.signal.aborted) return;
 
     // A turn the user cannot reload is a turn that never happened, so the run is
-    // written to the same conversation history as a single-model answer. A failed
-    // write warns on a completed turn; it never pretends generation failed.
+    // written to the same conversation history as a single-model answer — and it
+    // is written before any of it reaches the browser, because a client that
+    // disconnects mid-delivery has still spent the account's quota on a complete
+    // answer. A failed write warns on a completed turn; it never pretends
+    // generation failed.
     let saveWarning = null;
     if (text.trim().length > 0) {
       try {
@@ -335,6 +381,14 @@ router.post("/chat", chatRateLimiter, async (req, res, next) => {
         saveWarning = saveWarningFor(error);
       }
     }
+
+    if (controller.signal.aborted || clientAborted) return;
+    for (let index = 0; index < text.length; index += 160) {
+      if (controller.signal.aborted) return;
+      sendEvent(res, { type: "delta", content: text.slice(index, index + 160) });
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    if (controller.signal.aborted) return;
 
     sendEvent(res, {
       type: "done",

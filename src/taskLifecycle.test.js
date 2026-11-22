@@ -31,7 +31,8 @@ const fakeProvider = await startFakeProvider();
 const { default: app } = await import("./index.js");
 const { default: mongoose } = await import("mongoose");
 const { default: Conversation } = await import("./conversation.js");
-const { default: Task } = await import("./task.js");
+const { default: Task, MAX_TASK_EVENTS, MAX_TASK_MESSAGE_CHARS } = await import("./task.js");
+const { appendRunEvents } = await import("./taskEvents.js");
 const state = await import("./taskState.js");
 const worker = await import("./taskWorker.js");
 
@@ -411,7 +412,7 @@ test("1.2 submit input is validated before a task exists, so a bad request makes
   const empty = await submit(cookie, "   ");
   assert.equal(empty.status, 400);
   assert.equal(empty.body.code, "invalid_prompt");
-  const tooLong = await submit(cookie, "x".repeat(20001));
+  const tooLong = await submit(cookie, "x".repeat(MAX_TASK_MESSAGE_CHARS + 1));
   assert.equal(tooLong.status, 400);
   assert.equal(tooLong.body.code, "invalid_prompt");
   assert.equal((await api("/api/tasks", { cookie })).body.tasks.length, 0, "a rejected submission created a task");
@@ -505,4 +506,39 @@ test("1.3 a provider failure is recorded as failed with its code, never as compl
   assert.equal(events.body.events.some(event => event.status === "failed"), true);
   const states = events.body.events.map(event => event.state || event.status);
   assert.equal(states.includes("completed"), false, JSON.stringify(events.body.events));
+});
+
+test("6.2 a replay whose cursor fell out of the retained window says so instead of looking continuous", async () => {
+  const cookie = await newUser();
+  const created = await submit(cookie, "A run whose log outgrows its window.");
+  const taskId = created.body.task.taskId;
+  await waitForState(cookie, taskId, "completed");
+
+  // The log is bounded, so writing past the cap drops the oldest rows. The rows
+  // are numbered by the same helper the worker uses, not by this test.
+  const run = { events: [] };
+  const written = MAX_TASK_EVENTS + 10;
+  for (let index = 0; index < written; index += 1) {
+    appendRunEvents(run, [{ phase: "tool", status: "completed", message: `step ${index + 1}` }]);
+  }
+  assert.equal(run.events.length, MAX_TASK_EVENTS, "the fixture really did outgrow the window");
+  const firstKept = run.events[0].seq;
+  assert.ok(firstKept > 1, "the oldest rows are gone");
+  await Task.updateOne({ taskId }, { $set: { events: run.events } });
+
+  const behind = await eventsOf(cookie, taskId, 1);
+  assert.equal(behind.status, 200);
+  assert.equal(behind.body.gap, true, "rows the client asked for were dropped without telling it");
+  assert.equal(behind.body.firstSeq, firstKept);
+  assert.equal(behind.body.lastSeq, written);
+  assert.ok(behind.body.events.every(event => event.seq > 1), "the replay went backwards");
+  assert.equal(behind.body.state, "completed", "the authoritative snapshot still answers for the task");
+
+  // A cursor the window still covers is not a gap, and neither is one at the head.
+  const covered = await eventsOf(cookie, taskId, firstKept - 1);
+  assert.equal(covered.body.gap, false);
+  assert.equal(covered.body.events.length, MAX_TASK_EVENTS);
+  const head = await eventsOf(cookie, taskId, written);
+  assert.equal(head.body.gap, false);
+  assert.deepEqual(head.body.events, []);
 });

@@ -23,7 +23,10 @@ import { TASK_STATES, TERMINAL_STATES } from "./taskState.js";
 export const TASK_ID_PREFIX = "tsk_";
 export const TASK_ID_PATTERN = /^tsk_[0-9a-f]{24}$/;
 export const MAX_TASK_DESCRIPTION_CHARS = 20000;
-export const MAX_TASK_MESSAGE_CHARS = 20000;
+export const MAX_TASK_MESSAGE_CHARS = 2_000_000;
+// The same bound a stored assistant message has, so a live partial is never
+// shorter than the answer it is a prefix of.
+export const MAX_TASK_OUTPUT_CHARS = 100000;
 export const MAX_EVENT_MESSAGE_CHARS = 240;
 // Progress rows are capped the same way the desktop run caps them today, so the
 // one existing bound carries over instead of a second, softer one being invented.
@@ -212,7 +215,18 @@ const requestSchema = new mongoose.Schema({
   assistantMessageId: { type: String, default: "", maxlength: 80 },
   // The daily quota is spent once per task, not once per attempt, so a recovery
   // must be able to see that it already paid.
-  quotaConsumed: { type: Boolean, default: false }
+  quotaConsumed: { type: Boolean, default: false },
+  // A chat turn that asked for the Combo selection or for server-side plugin
+  // tools. Both are the worker's to run, so the choice has to survive the
+  // hand-off rather than live in the tab that sent it.
+  combo: { type: Boolean, default: false },
+  pluginTools: { type: Boolean, default: false },
+  // True when this submission reused a prompt row the chat already had: the
+  // user asked to try the same turn again. The retry's own rows then join the
+  // transcript after what the earlier attempt left, so a reload reads
+  // prompt → failed attempt → answer instead of burying the failure below the
+  // answer that replaced it.
+  retry: { type: Boolean, default: false }
 }, { _id: false });
 
 const resultSchema = new mongoose.Schema({
@@ -223,10 +237,23 @@ const resultSchema = new mongoose.Schema({
   finishReason: { type: String, default: "", maxlength: 40 }
 }, { _id: false });
 
+// The answer as it is being written. A chat that was closed, switched away from
+// or reloaded reads this instead of waiting for the run to end, so the text here
+// is always a prefix of what the conversation will hold — never a summary of it.
+const outputSchema = new mongoose.Schema({
+  text: { type: String, default: "", maxlength: MAX_TASK_OUTPUT_CHARS },
+  updatedAt: { type: Date, default: null },
+  messageId: { type: String, default: "", maxlength: 80 },
+  finishReason: { type: String, default: "", maxlength: 40 }
+}, { _id: false });
+
 const taskSchema = new mongoose.Schema({
   taskId: { type: String, required: true, unique: true },
   userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
   conversationId: { type: String, default: "" },
+  // The retry identity a client chose for one intent, as a digest. Empty for an
+  // unkeyed submission, which stays a new task however many times it is sent.
+  idempotencyKey: { type: String, default: "", maxlength: 64 },
   description: { type: String, default: "", maxlength: MAX_TASK_DESCRIPTION_CHARS },
   state: { type: String, enum: TASK_STATES, default: "queued", required: true },
   stage: { type: String, default: "queued", maxlength: 60 },
@@ -241,6 +268,7 @@ const taskSchema = new mongoose.Schema({
   recovery: { type: recoverySchema, default: () => ({}) },
   request: { type: requestSchema, default: () => ({}) },
   result: { type: resultSchema, default: () => ({}) },
+  output: { type: outputSchema, default: () => ({}) },
   lease: { type: leaseSchema, default: () => ({}) },
   dispatch: { type: dispatchSchema, default: () => ({}) },
   cancelRequestedAt: { type: Date, default: null },
@@ -257,6 +285,15 @@ const taskSchema = new mongoose.Schema({
 taskSchema.index({ userId: 1, state: 1, lastActivityAt: -1 });
 taskSchema.index({ userId: 1, createdAt: -1 });
 taskSchema.index({ state: 1, "lease.expiresAt": 1 });
+// The database decides that one intent is one task, so two submissions that
+// raced past the read still produce a single record. Partial, because every
+// unkeyed task shares the empty key and must not collide with the others.
+taskSchema.index(
+  { userId: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { idempotencyKey: { $type: "string", $gt: "" } } }
+);
+// The sidebar reads the live state of each chat from here.
+taskSchema.index({ userId: 1, conversationId: 1, lastActivityAt: -1 });
 // Only terminal tasks ever get an expiry, so an open or waiting task cannot be
 // collected out from under the user.
 taskSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0, partialFilterExpression: { expiresAt: { $type: "date" } } });

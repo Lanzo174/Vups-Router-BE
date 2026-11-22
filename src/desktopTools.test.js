@@ -87,6 +87,24 @@ function runId(label) {
   return `desktop_${label}_${Date.now()}_${counter}`;
 }
 
+async function waitForProviderRequest(count, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (fakeProvider.state.chatRequests.length < count) {
+    if (Date.now() >= deadline) assert.fail(`the provider never saw request ${count}`);
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
+async function waitForRunReleased(cookie, id, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const current = await api(`/api/chat/desktop-tools/events?runId=${id}`, { cookie });
+    if (current.status === 404 || current.body?.busy === false) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail(`desktop run ${id} did not release its busy lock`);
+}
+
 async function api(path, { method = "GET", body, cookie } = {}) {
   const response = await fetch(`${baseURL}${path}`, {
     method,
@@ -181,7 +199,7 @@ test("the desktop route offers every native local tool and returns the model's c
   const { DESKTOP_TOOL_NAMES } = await import("./desktopTools.js");
   const offered = body.tools.map(tool => tool.function.name);
   assert.deepEqual(offered, [...DESKTOP_TOOL_NAMES]);
-  assert.equal(offered.length, 30);
+  assert.equal(offered.length, 31);
   for (const name of [
     "search_file_contents",
     "create_directory",
@@ -197,6 +215,7 @@ test("the desktop route offers every native local tool and returns the model's c
     "list_installed_apps",
     "find_app",
     "launch_app",
+    "open_terminal",
     "open_with_app",
     "list_processes",
     "close_app",
@@ -581,15 +600,22 @@ test("an exhausted retry budget says the model is unavailable and reports how ha
   delete process.env.VUPS_MAX_RETRIES;
 });
 
-test("the desktop prompt never stops a task to ask where the work lives", async () => {
+test("the desktop prompt asks for a project folder instead of inventing a root", async () => {
   const { DESKTOP_TOOL_PROMPT } = await import("./desktopTools.js");
 
   assert.match(
     DESKTOP_TOOL_PROMPT,
-    /the app's own Files folder inside the user's Documents folder/,
-    "an unbound chat is given the real default location"
+    /no project folder attached has no workspace root/,
+    "an unbound chat is told it has no root"
   );
-  assert.match(DESKTOP_TOOL_PROMPT, /Do not ask where the work should live/);
+  assert.match(DESKTOP_TOOL_PROMPT, /ask the user to choose a project folder for this chat/);
+  assert.match(DESKTOP_TOOL_PROMPT, /no_workspace/);
+  assert.match(DESKTOP_TOOL_PROMPT, /workspace_required/);
+  assert.doesNotMatch(
+    DESKTOP_TOOL_PROMPT,
+    /app's own Files folder|Do not ask where the work should live/,
+    "the app's storage folder is never offered as a project"
+  );
   assert.doesNotMatch(
     DESKTOP_TOOL_PROMPT,
     /ask the user to add the folder or change modes/,
@@ -616,6 +642,21 @@ test("the desktop prompt bans invented Windows permission advice", async () => {
   const recent = DESKTOP_TOOLS.find(tool => tool.function.name === "list_recent_files");
   assert.ok(recent, "the deterministic newest-files tool is offered to the model");
   assert.match(recent.function.description, /sorted by last-modified time/);
+});
+
+test("the desktop prompt asks for one honest sentence beside each group of calls", async () => {
+  const { DESKTOP_TOOL_PROMPT } = await import("./desktopTools.js");
+
+  // The model's own words are the only source for what it plans next: a line
+  // this app wrote about work it cannot observe would be an invention.
+  assert.match(
+    DESKTOP_TOOL_PROMPT,
+    /In the same reply that carries a group of tool calls, write one short sentence saying what you are doing now/,
+    "the sentence is asked for beside the calls, not instead of them"
+  );
+  assert.match(DESKTOP_TOOL_PROMPT, /Name only the operations those calls actually perform/);
+  assert.match(DESKTOP_TOOL_PROMPT, /never an outcome a tool result has not confirmed/);
+  assert.match(DESKTOP_TOOL_PROMPT, /This line is progress while you work, not the final answer/);
 });
 
 test("a permission question is recognized only after real tool work", async () => {
@@ -938,9 +979,11 @@ test("cancelling a tool turn stops the execution loop without a fabricated final
     signal: controller.signal
   }).catch(error => error);
 
-  setTimeout(() => controller.abort(), 80);
+  await waitForProviderRequest(1);
+  controller.abort();
   const outcome = await pending;
   assert.equal(outcome.name, "AbortError");
+  await waitForRunReleased(cookie, id);
 
   fakeProvider.state.set({ chatDelayMs: 0, chatResponseText: null, nudgeToolCalls: null });
   const next = await api("/api/chat/desktop-tools", {

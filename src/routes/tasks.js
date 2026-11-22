@@ -1,8 +1,10 @@
 import { Router } from "express";
+import crypto from "node:crypto";
 import mongoose from "mongoose";
 import connectToDatabase from "../db.js";
+import Conversation from "../conversation.js";
 import { chatRateLimiter, requireAuth } from "../middleware.js";
-import { MAX_TASK_DESCRIPTION_CHARS, validClarificationId, validTaskId } from "../task.js";
+import Task, { MAX_TASK_MESSAGE_CHARS, newTaskId, validClarificationId, validTaskId } from "../task.js";
 import { TaskStateError, isTerminal } from "../taskState.js";
 import {
   TaskNotFoundError,
@@ -13,18 +15,23 @@ import {
   requireTask,
   taskDetail,
   taskEventsAfter,
+  taskOutput,
   taskSummary,
   transition
 } from "../taskStore.js";
+import { attachmentMetadata, validateImages } from "../chatImages.js";
+import { deleteTaskImages, saveTaskImages } from "../taskImage.js";
 import {
   ClarificationError,
   answerClarification,
   pendingClarificationOf,
   pendingClarificationPayload
 } from "../taskClarification.js";
-import { abortTask } from "../taskWorker.js";
+import { abortTask, persistCancelledTask } from "../taskWorker.js";
 import { notifyTaskCancelled, notifyTaskQueued } from "../taskDispatch.js";
 import { progressText } from "../taskEvents.js";
+import { COMBO_MODEL_ID } from "../comboConfig.js";
+import { persistSubmittedMessage, parseMessageId } from "./chat.js";
 
 /**
  * The task API (Phase 1.1/1.2).
@@ -88,11 +95,12 @@ function withClarification(record, task, { full }) {
  * it: the worker re-resolves the selection when it runs, so a rotated key is
  * picked up and nothing secret is stored.
  */
-function requestFrom(body) {
+function requestFrom(body, userMessageId = newMessageId()) {
   const mode = textBody(body?.mode, 20) || "general";
   const temperature = Number(body?.temperature);
+  const model = textBody(body?.model, 120);
   return {
-    model: textBody(body?.model, 120),
+    model,
     configId: textBody(body?.configId, 80),
     providerId: textBody(body?.providerId, 80),
     source: textBody(body?.source, 20),
@@ -100,39 +108,145 @@ function requestFrom(body) {
     temperature: Number.isFinite(temperature) ? temperature : null,
     vups: body?.vups === true,
     workspacePath: textBody(body?.workspacePath, 200),
-    userMessageId: newMessageId(),
+    // A client that predates the combo flag still selects Combo by its reserved
+    // model ID. Infer it here so the stored request describes what was chosen.
+    combo: body?.combo === true || model === COMBO_MODEL_ID,
+    pluginTools: body?.pluginTools === true,
+    userMessageId,
     assistantMessageId: newMessageId(),
     quotaConsumed: false
   };
 }
 
+/**
+ * The retry identity of one intent, or "".
+ *
+ * A digest rather than the key itself, because the client's key is the brief
+ * plus the chat it came from and has no useful length bound. Hashing it also
+ * gives a stable message id for the same intent, so a submission that saved the
+ * message and then lost its response appends nothing on the retry.
+ */
+function idempotencyKeyFrom(req) {
+  const raw = req.get("Idempotency-Key") ?? req.body?.idempotencyKey;
+  if (typeof raw !== "string") return "";
+  const key = raw.trim();
+  if (!key) return "";
+  return crypto.createHash("sha256").update(key).digest("hex");
+}
+
 router.post("/", chatRateLimiter, async (req, res, next) => {
   try {
+    if (req.user?.aiEnabled === false) {
+      return res.status(403).json({ message: "AI chat has been disabled for your account by an administrator.", code: "ai_disabled" });
+    }
+    // Attachments are validated before anything is written, so a rejected image
+    // leaves no chat, no message and no task behind.
+    const attached = validateImages(req.body?.images);
+    if (attached.error) {
+      return res.status(400).json({ code: "invalid_images", message: attached.error });
+    }
     // Only the outer whitespace goes: what the user typed is the instruction the
     // task runs on, including its line breaks.
     const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
-    if (!prompt) {
+    if (!prompt && attached.images.length === 0) {
       return res.status(400).json({ code: "invalid_prompt", message: "Say what the task should do." });
     }
-    if (prompt.length > MAX_TASK_DESCRIPTION_CHARS) {
+    if (prompt.length > MAX_TASK_MESSAGE_CHARS) {
       return res.status(400).json({
         code: "invalid_prompt",
-        message: `A task description must be ${MAX_TASK_DESCRIPTION_CHARS} characters or fewer.`
+        message: `A message must be ${MAX_TASK_MESSAGE_CHARS} characters or fewer.`
       });
     }
     const conversationId = textBody(req.body?.conversationId, 40);
     if (conversationId && !mongoose.isValidObjectId(conversationId)) {
       return res.status(400).json({ code: "invalid_conversation_id", message: "That conversation does not exist." });
     }
+    const idempotencyKey = idempotencyKeyFrom(req);
     await connectToDatabase();
+
+    if (idempotencyKey) {
+      const existing = await Task.findOne({ userId: req.userId, idempotencyKey }).lean();
+      if (existing) return res.status(202).json(taskField(existing));
+    }
+
+    // A retry names the user message it repeats. Reusing that row keeps the
+    // prompt in the transcript exactly once and runs the new attempt against the
+    // context the original one had. It is adopted only when this chat owns such
+    // a user row with this exact text, so an ordinary send — including a
+    // deliberately repeated prompt — still appends its own message.
+    const retryUserMessageId = parseMessageId(req.body?.retryUserMessageId);
+    const retryRow = retryUserMessageId && conversationId
+      ? await Conversation.exists({
+          _id: conversationId,
+          userId: req.userId,
+          messages: { $elemMatch: { role: "user", messageId: retryUserMessageId, content: prompt } }
+        })
+      : null;
+
+    // Save first, execute second. The chat and the user's own message are on
+    // disk before a task exists, so the sidebar shows the prompt whether or not
+    // a worker ever picks the run up, and a run that cannot start — a removed
+    // configuration, a provider that is down — cannot take the prompt with it.
+    const request = requestFrom(
+      req.body,
+      retryRow ? retryUserMessageId : idempotencyKey ? idempotencyKey.slice(0, 24) : newMessageId()
+    );
+    request.retry = Boolean(retryRow);
+    let savedConversationId;
+    try {
+      savedConversationId = await persistSubmittedMessage({
+        userId: req.userId,
+        conversationId,
+        content: prompt,
+        messageId: request.userMessageId,
+        attachments: attachmentMetadata(attached.images)
+      });
+    } catch {
+      return res.status(503).json({
+        code: "persist_failed",
+        message: "VupsRouter could not save your message, so the task was not started. Try again."
+      });
+    }
+    if (!savedConversationId) {
+      // Ownership is decided here rather than discovered by the worker: another
+      // account's conversation is absent, not writable, and nothing was appended.
+      return res.status(404).json({ code: "conversation_not_found", message: "That conversation does not exist." });
+    }
+
     // The record is the whole response. A client that never comes back has lost
     // nothing: the task is already the server's to finish.
-    const task = await createTask({
-      userId: req.userId,
-      description: prompt,
-      ...(conversationId ? { conversationId } : {}),
-      request: requestFrom(req.body)
-    });
+    //
+    // The pixels are durable before the queue row exists, under the id that row
+    // will carry: a worker that claims the task in the same moment must find the
+    // images the user attached, not an empty hand.
+    const taskId = newTaskId();
+    if (attached.images.length > 0) {
+      try {
+        await saveTaskImages({ taskId, userId: req.userId, images: attached.images });
+      } catch {
+        return res.status(503).json({
+          code: "persist_failed",
+          message: "VupsRouter could not save your attachments, so the task was not started. Try again."
+        });
+      }
+    }
+    let task;
+    try {
+      task = await createTask({
+        taskId,
+        userId: req.userId,
+        description: prompt,
+        conversationId: savedConversationId,
+        idempotencyKey,
+        request
+      });
+    } catch (error) {
+      await deleteTaskImages(taskId).catch(() => {});
+      throw error;
+    }
+    // A duplicate intent adopted the record the first submission wrote, so these
+    // pixels belong to nobody.
+    if (task.taskId !== taskId) await deleteTaskImages(taskId).catch(() => {});
     wakeRunner(task.taskId);
     return res.status(202).json(taskField(task));
   } catch (error) {
@@ -188,10 +302,15 @@ router.get("/:taskId/events", async (req, res, next) => {
       conversationId: task.conversationId || null,
       done: isTerminal(task.state),
       lastSeq: replay.lastSeq,
+      firstSeq: replay.firstSeq,
+      gap: replay.gap,
       // The question itself, not a "the model asked something" row: this is the
       // channel a reopening or sleeping client reads, and it has to be able to
       // show what is being waited for without a second request.
       pendingClarification: pendingClarificationPayload(task, { full: true }),
+      // The answer so far. A reopened chat needs the text without a second read,
+      // and the row list is capped, so the text cannot ride inside an event.
+      output: taskOutput(task),
       events: replay.events
     });
   } catch (error) {
@@ -217,6 +336,7 @@ router.post("/:taskId/cancel", chatRateLimiter, async (req, res, next) => {
     const { task } = await cancelTask({ taskId: req.params.taskId, userId: req.userId });
     abortTask(task.taskId);
     notifyTaskCancelled(task.taskId).catch(() => {});
+    await persistCancelledTask(task.taskId);
     return res.json(taskDetailField(task));
   } catch (error) {
     if (error instanceof TaskNotFoundError) {
@@ -262,6 +382,9 @@ router.post("/:taskId/resume", chatRateLimiter, async (req, res, next) => {
         clarificationId: asked.clarificationId
       });
     }
+    if (req.user?.aiEnabled === false) {
+      return res.status(403).json({ message: "AI chat has been disabled for your account by an administrator.", code: "ai_disabled" });
+    }
     await transition(task, "queued", {
       stage: "queued",
       event: { phase: "task", status: "running", key: "queued", message: progressText("Queued again to carry on.") }
@@ -300,6 +423,10 @@ router.post("/:taskId/clarifications/:clarificationId/answer", chatRateLimiter, 
     }
     await connectToDatabase();
     const task = await requireTask({ taskId: req.params.taskId, userId: req.userId });
+    // Terminal tasks still receive answerClarification's existing task_terminal response.
+    if (req.user?.aiEnabled === false && !isTerminal(task.state)) {
+      return res.status(403).json({ message: "AI chat has been disabled for your account by an administrator.", code: "ai_disabled" });
+    }
     const answered = await answerClarification({
       task,
       clarificationId: req.params.clarificationId,

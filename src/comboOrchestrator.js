@@ -6,7 +6,7 @@ import {
   resolveComboProvider
 } from "./comboAvailability.js";
 import { comboFailoverCategory, comboFailureReason } from "./comboFailover.js";
-import { COMBO_MAX_SELECTED_MODELS } from "./comboConfig.js";
+import { COMBO_MAX_WORKING_MODELS } from "./comboConfig.js";
 
 export const COMBO_EXECUTION = "sequential-failover";
 
@@ -104,6 +104,30 @@ function logFailure(descriptor, error, category) {
  * honest error instead of hiding behind another model. Nothing is probed,
  * compared or synthesized, so a run never spends requests beyond its attempts.
  */
+/**
+ * Whether the conversation carries a picture.
+ *
+ * A model that cannot read one is never asked about one, so the run asks only
+ * the models that are known to carry images.
+ */
+export function messagesCarryImages(messages) {
+  if (!Array.isArray(messages)) return false;
+  return messages.some(message => {
+    const content = message?.content;
+    if (Array.isArray(content)) {
+      return content.some(
+        part =>
+          part?.type === "image_url" ||
+          part?.type === "image" ||
+          typeof part?.image_url === "string" ||
+          typeof part?.image === "string"
+      );
+    }
+    if (Array.isArray(message?.images)) return message.images.length > 0;
+    return typeof message?.image_url === "string";
+  });
+}
+
 export async function runComboChat({ userId, config, messages, signal = null, onEvent = null }) {
   const emit = event => {
     try {
@@ -122,26 +146,40 @@ export async function runComboChat({ userId, config, messages, signal = null, on
   }
   if (cancelled(signal)) throw new ComboCancelledError();
 
-  const limit = Math.max(1, Math.min(COMBO_MAX_SELECTED_MODELS, Number(settings.maxWorkingModels) || 4));
-  const candidates = descriptors.slice(0, limit);
-  const deferred = descriptors.slice(limit);
+  const limit = Math.max(1, Math.min(COMBO_MAX_WORKING_MODELS, Number(settings.maxWorkingModels) || 4));
+  // A model that cannot see pictures is never asked about a picture. The
+  // user's own order and selection are kept; the run simply asks only the
+  // models that can carry the image.
+  const withImages = messagesCarryImages(messages);
+  const candidates = withImages
+    ? descriptors.filter(descriptor => descriptor?.vision === true)
+    : descriptors.slice(0, limit);
+  const deferred = withImages ? descriptors.filter(descriptor => descriptor?.vision !== true) : descriptors.slice(limit);
+  if (withImages && candidates.length === 0) {
+    throw new ComboError(
+      "None of the models in Vups Combo AI can read images. Choose a model that supports pictures in Combo settings.",
+      400,
+      "no_vision_models"
+    );
+  }
+  const working = candidates.slice(0, limit);
   const runId = randomUUID();
   const startedAt = Date.now();
 
-  emit({ type: "run", runId, execution: COMBO_EXECUTION, selectedCount: descriptors.length, attemptLimit: candidates.length });
+  emit({ type: "run", runId, execution: COMBO_EXECUTION, selectedCount: descriptors.length, attemptLimit: working.length });
   emit({
     type: "pool",
-    active: candidates.map(descriptor => publicModel(descriptor)),
+    active: working.map(descriptor => publicModel(descriptor)),
     deferredCount: deferred.length,
     selectedCount: descriptors.length,
-    attemptLimit: candidates.length
+    attemptLimit: working.length
   });
   emit({
     type: "stage",
     phase: "starting",
-    message: candidates.length === 1
-      ? `Asking ${candidates[0].label}`
-      : `Trying ${candidates.length} models one at a time, in your order`
+    message: working.length === 1
+      ? `Asking ${working[0].label}`
+      : `Trying ${working.length} models one at a time, in your order`
   });
 
   const attempts = [];
@@ -149,9 +187,9 @@ export async function runComboChat({ userId, config, messages, signal = null, on
   let finalText = "";
   let finalModel = null;
 
-  for (let index = 0; index < candidates.length; index += 1) {
+  for (let index = 0; index < working.length; index += 1) {
     if (cancelled(signal)) throw new ComboCancelledError();
-    const descriptor = candidates[index];
+    const descriptor = working[index];
     const attempt = index + 1;
     const modelStarted = Date.now();
     const identity = {
@@ -160,7 +198,7 @@ export async function runComboChat({ userId, config, messages, signal = null, on
       provider: descriptor.provider,
       model: descriptor.model
     };
-    emit({ type: "model", ...identity, status: "started", attempt, index, total: candidates.length });
+    emit({ type: "model", ...identity, status: "started", attempt, index, total: working.length });
 
     let content = "";
     let failure = null;
@@ -181,7 +219,7 @@ export async function runComboChat({ userId, config, messages, signal = null, on
 
     if (!failure) {
       attempts.push({ ...publicModel(descriptor), attempt, status: "succeeded", latencyMs, chars: content.length });
-      emit({ type: "model", ...identity, status: "finished", attempt, index, total: candidates.length, latencyMs, chars: content.length });
+      emit({ type: "model", ...identity, status: "finished", attempt, index, total: working.length, latencyMs, chars: content.length });
       finalText = content;
       finalModel = identity;
       break;
@@ -190,7 +228,7 @@ export async function runComboChat({ userId, config, messages, signal = null, on
     const category = comboFailoverCategory(failure);
     const reason = comboFailureReason(failure);
     logFailure(descriptor, failure, category);
-    const next = category ? candidates[index + 1] || null : null;
+    const next = category ? working[index + 1] || null : null;
     attempts.push({
       ...publicModel(descriptor),
       attempt,
@@ -206,7 +244,7 @@ export async function runComboChat({ userId, config, messages, signal = null, on
       status: "failed",
       attempt,
       index,
-      total: candidates.length,
+      total: working.length,
       latencyMs,
       category,
       reason,
@@ -248,7 +286,7 @@ export async function runComboChat({ userId, config, messages, signal = null, on
       runId,
       execution: COMBO_EXECUTION,
       selectedCount: descriptors.length,
-      attemptLimit: candidates.length,
+      attemptLimit: working.length,
       attemptedCount: attempts.length,
       deferredCount: deferred.length,
       durationMs: Date.now() - startedAt,

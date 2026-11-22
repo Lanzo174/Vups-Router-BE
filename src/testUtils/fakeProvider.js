@@ -336,6 +336,31 @@ export async function startFakeProvider() {
         res.flushHeaders?.();
         await new Promise(resolve => setTimeout(resolve, state.behavior.streamInitialDelayMs));
       }
+      // A streamed tool call is the same contract as the buffered one, sent in
+      // fragments: the id and name once, the arguments in pieces, then a
+      // tool_calls stop. A reader that only understands whole messages would
+      // see no call at all here.
+      if (Array.isArray(state.behavior.toolCalls) && state.behavior.toolCalls.length > 0) {
+        const frame = delta => `data: ${JSON.stringify({ id: "chatcmpl-fake", model, choices: [{ delta, finish_reason: null }] })}\n\n`;
+        state.behavior.toolCalls.forEach((call, index) => {
+          const args = JSON.stringify(call.args ?? {});
+          const split = Math.ceil(args.length / 2);
+          res.write(frame({
+            tool_calls: [{
+              index,
+              id: call.id || `fake_call_${index}`,
+              type: "function",
+              function: { name: call.name, arguments: "" }
+            }]
+          }));
+          res.write(frame({ tool_calls: [{ index, function: { arguments: args.slice(0, split) } }] }));
+          res.write(frame({ tool_calls: [{ index, function: { arguments: args.slice(split) } }] }));
+        });
+        res.write(`data: ${JSON.stringify({ id: "chatcmpl-fake", model, choices: [{ delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
       if (state.behavior.emptyStream) {
         res.write(`data: ${JSON.stringify({ id: "chatcmpl-fake", model, choices: [{ delta: { role: "assistant" }, finish_reason: null }] })}\n\n`);
         res.write(`data: ${JSON.stringify({ id: "chatcmpl-fake", model, choices: [{ delta: {}, finish_reason: state.behavior.finishReason }] })}\n\n`);
@@ -383,8 +408,15 @@ export async function startFakeProvider() {
         res.end();
         return;
       }
-      const chunks = state.behavior.chatResponseText
-        ? state.behavior.chatResponseText.match(/[\s\S]{1,240}/g) || [""]
+      // A responder decides the answer per request on both transports, so a test
+      // that tells two concurrent requests apart does not have to know whether
+      // the caller asked for a stream.
+      const streamed = typeof state.behavior.chatResponder === "function"
+        ? state.behavior.chatResponder(body, model)
+        : null;
+      const streamText = typeof streamed === "string" ? streamed : state.behavior.chatResponseText;
+      const chunks = streamText
+        ? streamText.match(/[\s\S]{1,240}/g) || [""]
         : ["Hello ", "from ", `${model}`, "!"];
       if (state.behavior.emptyDeltaFirst) {
         res.write(`data: ${JSON.stringify({ id: "chatcmpl-fake", model, choices: [{ delta: { role: "assistant" }, finish_reason: null }] })}\n\n`);

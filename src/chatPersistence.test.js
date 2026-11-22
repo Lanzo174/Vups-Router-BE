@@ -223,15 +223,21 @@ test("3. an empty model response is recorded instead of dropping the turn", asyn
   });
 });
 
-test("4. closing the app mid-generation keeps the message and marks the turn interrupted", async () => {
+test("4. Stop mid-generation keeps the message and marks the turn interrupted", async () => {
   const cookie = await signupUser();
   await configureProvider(cookie);
   fakeProvider.state.reset();
   fakeProvider.state.set({ streamChunkDelayMs: 120 });
 
-  const prompt = "disconnect-mid-stream-turn";
-  const stream = await startChatStream(cookie, chatBody(prompt), (event, controller) => {
-    if (event.type === "delta") controller.abort();
+  const prompt = "stopped-mid-stream-turn";
+  const assistantMessageId = "persist-stop-stream-1";
+  const stream = await startChatStream(cookie, chatBody(prompt, { assistantMessageId }), (event, controller) => {
+    if (event.type === "delta") {
+      // Stop is its own request. A socket that closes is not a Stop: the turn
+      // keeps generating and still owes the conversation its answer.
+      api("/api/chat/stop", { method: "POST", cookie, body: { messageId: assistantMessageId } }).catch(() => {});
+      controller.abort();
+    }
   });
   await stream.done.catch(() => {});
   fakeProvider.state.set({ streamChunkDelayMs: 5 });
@@ -242,7 +248,7 @@ test("4. closing the app mid-generation keeps the message and marks the turn int
     id = list.body.conversations.find(item => item.title.includes(prompt))?.id ?? null;
     if (!id) await new Promise(resolve => setTimeout(resolve, 50));
   }
-  assert.ok(id, "the chat is still listed after the app was closed");
+  assert.ok(id, "the chat is still listed after the turn was stopped");
   await waitForAssistantTurn(cookie, id, assistant => {
     assert.equal(assistant.status, "interrupted");
   });
@@ -283,6 +289,7 @@ test("6. Stop on a non-streaming turn keeps the message and discards the late an
   fakeProvider.state.set({ chatDelayMs: 300, chatResponseText: "answer that arrived after Stop" });
 
   const prompt = "stopped-non-streaming-turn";
+  const assistantMessageId = "persist-stop-single-1";
   const controller = new AbortController();
   const request = fetch(`${baseURL}/api/chat`, {
     method: "POST",
@@ -290,6 +297,7 @@ test("6. Stop on a non-streaming turn keeps the message and discards the late an
     body: JSON.stringify({
       stream: false,
       model: "fake-model-mini",
+      assistantMessageId,
       messages: [{ role: "user", content: prompt }]
     }),
     signal: controller.signal
@@ -300,6 +308,9 @@ test("6. Stop on a non-streaming turn keeps the message and discards the late an
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   assert.equal(fakeProvider.state.chatRequests.length, 1, "the upstream request is in flight");
+  const stopped = await api("/api/chat/stop", { method: "POST", cookie, body: { messageId: assistantMessageId } });
+  assert.equal(stopped.status, 200, stopped.text);
+  assert.equal(stopped.body.stopped, true, "the Stop reached the turn that was running");
   controller.abort();
   await request.catch(() => {});
   // Long enough that a provider answer arriving after Stop would have been saved.

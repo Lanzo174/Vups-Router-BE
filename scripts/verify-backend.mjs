@@ -73,7 +73,7 @@ async function verifyDevelopmentFlow() {
 
     const signup = await request("/api/auth/signup", {
       method: "POST",
-      body: JSON.stringify({ name: "Verify User", email: "verify@example.com", password: "correct-horse-battery" })
+      body: JSON.stringify({ name: "Verify User", email: "verify@example.com", password: "correct-horse-battery", acceptTerms: true })
     });
     assert.equal(signup.response.status, 201);
     assert.equal(signup.body.user.email, "verify@example.com");
@@ -82,7 +82,7 @@ async function verifyDevelopmentFlow() {
 
     const duplicate = await request("/api/auth/signup", {
       method: "POST",
-      body: JSON.stringify({ name: "Verify User", email: "verify@example.com", password: "correct-horse-battery" })
+      body: JSON.stringify({ name: "Verify User", email: "verify@example.com", password: "correct-horse-battery", acceptTerms: true })
     });
     assert.equal(duplicate.response.status, 409);
     console.log("[ok] dev: POST /api/auth/signup (duplicate) → 409");
@@ -165,7 +165,7 @@ async function verifyProductionFlow() {
 
     const signup = await request("/api/auth/signup", {
       method: "POST",
-      body: JSON.stringify({ name: "Prod User", email: "prod@example.com", password: "correct-horse-battery" })
+      body: JSON.stringify({ name: "Prod User", email: "prod@example.com", password: "correct-horse-battery", acceptTerms: true })
     });
     assert.equal(signup.response.status, 201);
     assert.equal(signup.response.headers.getSetCookie().length, 1);
@@ -186,7 +186,7 @@ async function verifyProductionFlow() {
     const blocked = await request("/api/auth/signup", {
       method: "POST",
       headers: { Origin: "https://evil.example.com" },
-      body: JSON.stringify({ name: "Evil", email: "evil@example.com", password: "correct-horse-battery" })
+      body: JSON.stringify({ name: "Evil", email: "evil@example.com", password: "correct-horse-battery", acceptTerms: true })
     });
     assert.equal(blocked.response.status, 403);
     console.log("[ok] prod: POST from unknown origin → 403");

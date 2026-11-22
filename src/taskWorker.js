@@ -9,10 +9,14 @@ import {
   persistConversation,
   persistGeneratedTurn,
   providerFailure,
-  recordUnansweredTurn,
   resolveChatProvider,
   vupsRetryOptions
 } from "./routes/chat.js";
+import { COMBO_MODEL_ID, comboConfigForUser } from "./comboConfig.js";
+import { ComboError, runComboChat } from "./comboOrchestrator.js";
+import { runPluginToolLoop } from "./plugins/toolChat.js";
+import { taskImagesFor } from "./taskImage.js";
+import { streamTaskAnswer } from "./taskStream.js";
 import {
   answerEvent,
   progressText,
@@ -29,6 +33,7 @@ import {
   heartbeatTask,
   markPlanStep,
   recordModelRequest,
+  recordTaskOutput,
   reconcileInterruptedTasks,
   releaseLease,
   saveTask,
@@ -265,7 +270,6 @@ async function safeAppend(task, events) {
  * run rewrites its own message instead of appending a second one.
  */
 async function buildTurn(task) {
-  const ownedMessageId = task.request?.assistantMessageId || "";
   let history = [];
   if (task.conversationId && mongoose.isValidObjectId(task.conversationId)) {
     const found = await Conversation.findOne({ _id: task.conversationId, userId: task.userId })
@@ -273,7 +277,7 @@ async function buildTurn(task) {
       .lean();
     history = found?.messages ?? [];
   }
-  const prior = history.filter(message => !ownedMessageId || message.messageId !== ownedMessageId);
+  const prior = storedMessages({ messages: history }, task);
   const userMessageId = task.request?.userMessageId || "";
   const alreadyWritten = Boolean(userMessageId) && prior.some(message => message.messageId === userMessageId);
   const messages = alreadyWritten
@@ -296,9 +300,13 @@ function upstreamFor(task, messages, { clarify = false } = {}) {
   ];
 }
 
-function storedMessages(conversation, ownedMessageId) {
-  return (conversation.messages || [])
-    .filter(message => !ownedMessageId || message.messageId !== ownedMessageId)
+function storedMessages(conversation, task) {
+  const history = conversation.messages || [];
+  const end = history.findIndex(message => message.messageId === task.request?.userMessageId);
+  const clarificationIds = new Set((task.clarifications || []).flatMap(row => [row.askedMessageId, row.answeredMessageId]).filter(Boolean));
+  return history
+    .filter((message, index) => end < 0 || index <= end || clarificationIds.has(message.messageId))
+    .filter(message => !task.request?.assistantMessageId || message.messageId !== task.request.assistantMessageId)
     .filter(message => (message.role === "user" || message.role === "assistant") && typeof message.content === "string")
     .map(message => ({
       role: message.role,
@@ -307,12 +315,65 @@ function storedMessages(conversation, ownedMessageId) {
     }));
 }
 
+/**
+ * The pixels ride on the request, never on the transcript. The conversation keeps
+ * attachment metadata only, so the copy sent upstream is the single place the
+ * decoded image belongs — and a recovered run reads it back from the task's own
+ * image rows instead of from a client that may be long gone.
+ */
+function withAttachedImages(messages, images, userMessageId) {
+  if (!Array.isArray(images) || images.length === 0) return messages;
+  const byId = userMessageId ? messages.findIndex(message => message.messageId === userMessageId) : -1;
+  const target = byId >= 0 ? byId : messages.map(message => message.role).lastIndexOf("user");
+  if (target < 0) return messages;
+  return messages.map((message, position) => (position === target ? { ...message, images } : message));
+}
+
 function hostOf(baseUrl) {
   try {
     return new URL(String(baseUrl)).host.slice(0, 120);
   } catch {
     return "";
   }
+}
+
+// The answer is checkpointed about once a second while it streams. Writing every
+// delta would be a database write per token; never writing would lose the text a
+// restarted run has already produced.
+const OUTPUT_CHECKPOINT_MS = 1000;
+
+/**
+ * Combo's live events, as durable progress rows. A failover the user watched in a
+ * closed tab has to be readable afterwards, so the switch is written down rather
+ * than only streamed.
+ */
+function comboProgressRow(event) {
+  if (event?.type === "stage") {
+    return {
+      phase: "provider",
+      status: "running",
+      key: `combo:${progressText(event.phase, 40)}`,
+      message: progressText(event.message)
+    };
+  }
+  if (event?.type !== "model") return null;
+  const key = `combo:model:${Number.isInteger(event.index) ? event.index : 0}`;
+  const label = progressText(event.label, 120) || "The model";
+  if (event.status === "failed") {
+    return {
+      phase: "provider",
+      status: "failed",
+      key,
+      code: progressText(event.category || "provider_error", 60),
+      message: progressText(`${label} ${progressText(event.reason, 160)}`)
+    };
+  }
+  return {
+    phase: "provider",
+    status: event.status === "finished" ? "completed" : "running",
+    key,
+    message: progressText(event.status === "finished" ? `${label} answered` : `Asking ${label}`)
+  };
 }
 
 /**
@@ -383,32 +444,53 @@ export async function executeTask(claimed, controllerOverride) {
     }
 
     await markPlanStep(task, "prepare", "running");
-    let provider;
-    let model;
-    try {
-      const resolved = await resolveChatProvider(task.userId, task.request || {});
-      provider = resolved.provider;
-      model = resolved.model;
-    } catch (error) {
-      await markPlanStep(task, "prepare", "failed", error?.code || "provider_unavailable");
-      return await failTask(task, error, {});
+
+    // The conversation is read and written before the model selection is
+    // resolved, so a run that cannot even find a provider still ends beside the
+    // prompt it was asked for rather than leaving an unexplained gap.
+    turn = await buildTurn(task);
+    // The submission already stored the user's message. Re-reading it rather
+    // than saving it again keeps this step off the write path entirely.
+    const conversation = turn.userMessageWritten
+      ? await Conversation.findOne({ _id: task.conversationId, userId: task.userId }).lean()
+      : await persistConversation(task.userId, task.conversationId || null, turn.messages, null);
+    if (String(task.conversationId || "") !== String(conversation._id)) {
+      task.conversationId = String(conversation._id);
+      await saveTask(task);
+    }
+    turn.messages = storedMessages(conversation, task);
+    turn.replyToMessageId = turn.messages.at(-1)?.messageId || task.request?.userMessageId;
+    const images = await taskImagesFor(task.taskId);
+
+    // Combo makes its own selection, so there is no single provider to resolve —
+    // the same reason the Combo chat endpoint never resolves one. Everything
+    // downstream that names a provider or a model has to know that.
+    const comboRequested =
+      task.request?.combo === true ||
+      String(task.request?.model || "").trim() === COMBO_MODEL_ID;
+    const combo = comboRequested ? await comboConfigForUser(task.userId) : null;
+    let provider = null;
+    let model = "";
+    if (!combo) {
+      try {
+        const resolved = await resolveChatProvider(task.userId, task.request || {});
+        provider = resolved.provider;
+        model = resolved.model;
+      } catch (error) {
+        await markPlanStep(task, "prepare", "failed", error?.code || "provider_unavailable");
+        return await failTask(task, error, { turn });
+      }
     }
 
     // Whether this model can be handed `ask_user` at all is a property of the
     // transport, not of the model's confidence: a provider without native tool
     // calling gets exactly the request it got before this feature existed.
-    const askCanClarify = supportsClarificationTool(toolTransportFor(provider, model));
-
-    turn = await buildTurn(task);
-    // Nothing slow happens before the user's message is on disk, so every way a
-    // task can end still leaves a conversation that can explain itself.
-    const conversation = await persistConversation(task.userId, task.conversationId || null, turn.messages, null);
-    if (String(task.conversationId || "") !== String(conversation._id)) {
-      task.conversationId = String(conversation._id);
-      await saveTask(task);
-    }
-    turn.messages = storedMessages(conversation, assistantMessageId);
-    turn.upstream = upstreamFor(task, turn.messages, { clarify: askCanClarify });
+    const askCanClarify = !combo && supportsClarificationTool(toolTransportFor(provider, model));
+    turn.upstream = upstreamFor(
+      task,
+      withAttachedImages(turn.messages, images, task.request?.userMessageId || ""),
+      { clarify: askCanClarify }
+    );
 
     if (task.request?.quotaConsumed !== true) {
       try {
@@ -440,9 +522,29 @@ export async function executeTask(claimed, controllerOverride) {
 
     const policy = vupsRetryOptions();
     const requestId = `task-${task.taskId}`;
-    const providerLabel = provider.providerId || provider.providerType || "";
-    const host = hostOf(provider.baseUrl);
+    const providerLabel = combo ? "vups_combo" : provider.providerId || provider.providerType || "";
+    const host = combo ? "" : hostOf(provider.baseUrl);
+    const askedModel = combo ? "combo" : model;
     let attempts = 1;
+    // The text so far survives a failed run: an answer the user watched arrive is
+    // not undone because the provider dropped the connection at the end of it.
+    let partialText = "";
+    let lastOutputWriteAt = 0;
+    const checkpoint = async text => {
+      partialText = text;
+      const now = Date.now();
+      if (lastOutputWriteAt && now - lastOutputWriteAt < OUTPUT_CHECKPOINT_MS) return;
+      lastOutputWriteAt = now;
+      await recordTaskOutput(task, { text, owner: workerLabel }).catch(() => {});
+    };
+    // Combo's events are appended through one chain, so a failover row is on the
+    // record before the next attempt starts instead of racing it.
+    let progressChain = Promise.resolve();
+    const comboProgress = event => {
+      const row = comboProgressRow(event);
+      if (!row) return;
+      progressChain = progressChain.then(() => safeAppend(task, [row])).catch(() => {});
+    };
     const askModel = () => withProviderRetry(
       async attempt => {
         attempts = attempt + 1;
@@ -462,35 +564,66 @@ export async function executeTask(claimed, controllerOverride) {
         await recordModelRequest(task, {
           requestId,
           attempt: attempts,
-          model,
+          model: askedModel,
           provider: providerLabel,
           host,
           status: "running",
           startedAt: new Date()
         });
-        return chatCompletion(
-          {
-            baseUrl: provider.baseUrl,
-            authMode: provider.authMode,
-            openapiBaseUrl: provider.openapiBaseUrl,
-            apiKey: provider.apiKey,
-            providerType: provider.providerType,
+        if (combo) {
+          const run = await runComboChat({
+            userId: task.userId,
+            config: combo,
+            messages: turn.upstream,
+            signal: controller.signal,
+            onEvent: comboProgress
+          });
+          await progressChain;
+          // Combo reports no finish reason of its own. Inventing one would put a
+          // provider field on the record that no provider ever sent.
+          return { content: run.finalText, finishReason: null };
+        }
+        const request = {
+          baseUrl: provider.baseUrl,
+          authMode: provider.authMode,
+          openapiBaseUrl: provider.openapiBaseUrl,
+          apiKey: provider.apiKey,
+          providerType: provider.providerType,
+          model,
+          messages: turn.upstream,
+          temperature: task.request?.temperature ?? undefined,
+          maxTokens: provider.maxTokens,
+          reasoning: provider.reasoning,
+          conversationId: task.conversationId || task.taskId,
+          requestId,
+          attempt: attempts,
+          // One tool, and no `tool_choice`: the model keeps the default
+          // "auto", so a model that has nothing to ask answers exactly as it
+          // did before. `toolChoice: "required"` would be the fake-clarification
+          // shortcut, and it is not honest work.
+          ...(askCanClarify ? { tools: TASK_CLARIFY_TOOLS } : {})
+        };
+        if (task.request?.pluginTools === true) {
+          const loop = await runPluginToolLoop({
+            userId: task.userId,
+            provider,
             model,
             messages: turn.upstream,
             temperature: task.request?.temperature ?? undefined,
             maxTokens: provider.maxTokens,
             reasoning: provider.reasoning,
-            conversationId: task.conversationId || task.taskId,
+            signal: controller.signal,
             requestId,
-            attempt: attempts,
-            // One tool, and no `tool_choice`: the model keeps the default
-            // "auto", so a model that has nothing to ask answers exactly as it
-            // did before. `toolChoice: "required"` would be the fake-clarification
-            // shortcut, and it is not honest work.
-            ...(askCanClarify ? { tools: TASK_CLARIFY_TOOLS } : {})
-          },
-          controller.signal
-        );
+            conversationId: task.conversationId || task.taskId
+          });
+          // Null means this transport cannot carry tools, or the account has
+          // none installed: the plain request below is the correct answer then.
+          if (loop) return loop;
+        }
+        if (toolTransportFor(provider, model) === "openai_chat") {
+          return streamTaskAnswer(request, { signal: controller.signal, onText: checkpoint });
+        }
+        return chatCompletion(request, controller.signal);
       },
       {
         ...policy,
@@ -511,7 +644,7 @@ export async function executeTask(claimed, controllerOverride) {
           await recordModelRequest(task, {
             requestId,
             attempt: event.attempt,
-            model,
+            model: askedModel,
             provider: providerLabel,
             host,
             status: "failed",
@@ -554,12 +687,35 @@ export async function executeTask(claimed, controllerOverride) {
     } catch (error) {
       if (controller.signal.aborted) return await handleAborted(task, turn, { lostLease });
       if (error instanceof TaskStoppedError) throw error;
+      await progressChain;
+      if (error instanceof ComboError) {
+        await recordModelRequest(task, {
+          requestId,
+          attempt: attempts,
+          model: askedModel,
+          provider: providerLabel,
+          host,
+          status: "failed",
+          code: error.code,
+          startedAt: new Date(),
+          endedAt: new Date()
+        });
+        await markPlanStep(task, "model", "failed", error.code);
+        // Combo has already tried every selected model in order. Asking the whole
+        // run again here would spend the account's quota twice on one failure.
+        return await failTask(task, {
+          code: error.code,
+          message: error.message,
+          status: error.status,
+          retryable: false
+        }, { turn, output: partialText });
+      }
       if (error instanceof ProviderError) {
         const failure = providerFailure(provider, error);
         await recordModelRequest(task, {
           requestId,
           attempt: attempts,
-          model,
+          model: askedModel,
           provider: providerLabel,
           host,
           status: "failed",
@@ -575,16 +731,20 @@ export async function executeTask(claimed, controllerOverride) {
           category: error.category,
           kind: error.category,
           retryable: error.retryable === true
-        }, { turn });
+        }, { turn, output: partialText });
       }
       await markPlanStep(task, "model", "failed", error?.code || "internal_error");
-      return await failTask(task, { code: error?.code || "internal_error", message: error?.message }, { turn });
+      return await failTask(task, {
+        code: error?.code || "internal_error",
+        message: error?.message,
+        status: Number.isFinite(error?.status) ? error.status : null
+      }, { turn, output: partialText });
     }
 
     await recordModelRequest(task, {
       requestId,
       attempt: attempts,
-      model,
+      model: askedModel,
       provider: providerLabel,
       host,
       status: "completed",
@@ -594,10 +754,16 @@ export async function executeTask(claimed, controllerOverride) {
     });
     await markPlanStep(task, "model", "completed");
 
+    // If this worker lost its lease (heartbeat lapsed) or was aborted while the
+    // model was answering, it must not persist the answer or mark the task
+    // completed — a recovery owner may already be handling it. Writing here
+    // would let two workers land the same answer and the same completion.
+    if (lostLease || controller.signal.aborted) return await handleAborted(task, turn, { lostLease });
+
     // The user may have cancelled while the model was answering. An answer that
     // arrives after that must not land in a conversation the user already ended.
     const status = await cancelRequested(task.taskId);
-    if (status.cancelled) return await handleCancelled(task, turn);
+    if (status.cancelled) return await handleCancelled(task);
 
     if (askCanClarify && result.toolTransport !== "text") {
       // Only a native call counts. A provider that rejected the tool contract
@@ -645,7 +811,9 @@ export async function executeTask(claimed, controllerOverride) {
       failure: null,
       title: null,
       requestId,
-      progress: (task.events || []).slice()
+      progress: (task.events || []).slice(),
+      replyToMessageId: turn.replyToMessageId,
+      placeAtTail: task.request?.retry === true
     });
     await markPlanStep(task, "save", "completed");
     task.result = {
@@ -653,6 +821,14 @@ export async function executeTask(claimed, controllerOverride) {
       summary: progressText(saved.summary, 500),
       finishReason: progressText(result.finishReason, 40)
     };
+    // The whole answer, on the record, before the state turns terminal: a chat
+    // that reopens reads the text from here without a second request, and the
+    // writer refuses to touch a finished task.
+    await recordTaskOutput(task, {
+      text: content,
+      finishReason: result.finishReason,
+      owner: workerLabel
+    }).catch(() => {});
     await transition(task, "completed", {
       stage: "done",
       error: null,
@@ -665,7 +841,7 @@ export async function executeTask(claimed, controllerOverride) {
       // Someone ended this task while it was running. Their state is the truth —
       // but a user cancellation still owes the conversation an answer-shaped row,
       // so a reload shows a cancelled turn instead of a message with no reply.
-      if (error.state === "cancelled") return await handleCancelled(task, turn || { messages: [] });
+      if (error.state === "cancelled") return await handleCancelled(task);
       return task;
     }
     // A bug here still has to end the record honestly. Leaving it "running" with
@@ -698,14 +874,13 @@ async function failTask(task, error, context = {}) {
   const code = error?.code || "provider_error";
   const message = error?.message || "The model did not answer.";
   await safeAppend(task, [providerFailureEvent(code)]);
+  if (context.output) {
+    // Half an answer the user watched arrive is still half an answer. The record
+    // keeps it so a reopened chat shows what was produced, not a blank failure.
+    await recordTaskOutput(task, { text: context.output, owner: workerLabel }).catch(() => {});
+  }
   if (context.turn) {
-    await recordUnansweredTurn(
-      task.userId,
-      task.conversationId,
-      context.turn.messages,
-      task.request?.assistantMessageId,
-      { code, message }
-    ).catch(() => {});
+    await persistStoppedTurn(task, context.turn, { code, message });
   }
   await transition(task, "failed", {
     stage: "stopped",
@@ -721,18 +896,38 @@ async function failTask(task, error, context = {}) {
   return task;
 }
 
-/**
- * The user cancelled. The cancel endpoint moved the record and wrote the event;
- * this closes the conversation side so a reload shows an interrupted turn.
- */
-async function handleCancelled(task, turn) {
-  await recordUnansweredTurn(
-    task.userId,
-    task.conversationId,
-    turn.messages,
-    task.request?.assistantMessageId,
-    { code: "client_aborted" }
-  ).catch(() => {});
+async function persistStoppedTurn(task, turn, failure) {
+  return persistGeneratedTurn({
+    userId: task.userId,
+    conversationId: task.conversationId,
+    messages: turn.messages,
+    fullText: task.output?.text || (failure.code === "client_aborted"
+      ? "You stopped this response before it produced any text."
+      : failure.message || "The model did not answer."),
+    messageId: task.request?.assistantMessageId,
+    finishReason: task.output?.finishReason || null,
+    failure,
+    progress: task.events || [],
+    replyToMessageId: turn.replyToMessageId || task.request?.userMessageId,
+    placeAtTail: task.request?.retry === true
+  });
+}
+
+export async function persistCancelledTask(taskId) {
+  const task = await Task.findOne({ taskId, state: "cancelled" }).lean();
+  if (!task?.conversationId || !task.request?.assistantMessageId) return;
+  const conversation = await Conversation.findOne({ _id: task.conversationId, userId: task.userId }).lean();
+  if (!conversation) return;
+  const messages = storedMessages(conversation, task);
+  await persistStoppedTurn(task, {
+    messages,
+    replyToMessageId: messages.findLast(message => message.role === "user")?.messageId || task.request?.userMessageId
+  }, { code: "client_aborted" });
+}
+
+async function handleCancelled(task) {
+  // The terminal snapshot, not a worker's stale copy, owns the last accepted checkpoint.
+  await persistCancelledTask(task.taskId);
   task.state = "cancelled";
   return task;
 }
@@ -755,7 +950,7 @@ async function handleAborted(task, turn, { lostLease = false } = {}) {
     // The record is gone (deleted by a retention pass or by hand). Nothing to run.
     return task;
   }
-  if (status.cancelled) return handleCancelled(task, turn);
+  if (status.cancelled) return handleCancelled(task);
   await markTaskInterrupted(task, "worker_aborted");
   return task;
 }

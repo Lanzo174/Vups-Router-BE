@@ -39,8 +39,7 @@ export const EXECUTING_STATES = Object.freeze([
   "running",
   "executing_tool",
   "retrying",
-  "verifying",
-  "recovering"
+  "verifying"
 ]);
 
 /** Open states that are not consuming a worker: waiting on a person or on the scheduler. */

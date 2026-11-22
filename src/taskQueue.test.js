@@ -146,6 +146,14 @@ async function waitForState(cookie, taskId, wanted, timeoutMs = 12000) {
   throw new Error(`task ${taskId} never reached ${JSON.stringify(wanted)}; last state ${last?.state}`);
 }
 
+async function waitForProviderRequest(count, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (fakeProvider.state.chatRequests.length < count) {
+    if (Date.now() >= deadline) assert.fail(`the provider never saw request ${count}`);
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
 async function waitForAllTerminal(cookie, taskIds, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs;
   let tasks = [];
@@ -647,6 +655,7 @@ test("4.14 a worker that stops mid-run leaves the task recoverable and names the
   worker.startTaskWorker({ tickMs: 40 });
   try {
     await waitForState(cookie, taskId, "running", 8000);
+    await waitForProviderRequest(1);
     await worker.stopTaskWorker();
 
     const stopped = await Task.findOne({ taskId }).lean();

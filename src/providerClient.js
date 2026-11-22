@@ -11,8 +11,8 @@ function envMillis(name, fallback) {
 // Fallback deadline for provider calls that arrive without a caller signal.
 // Chat routes always pass their own signal, so model generation is not capped
 // by these values; they only bound helper calls that have no caller of their own.
-const REQUEST_TIMEOUT_MS = envMillis("PROVIDER_TIMEOUT_MS", 60000);
-const STREAM_TIMEOUT_MS = envMillis("PROVIDER_STREAM_TIMEOUT_MS", 300000);
+const REQUEST_TIMEOUT_MS = envMillis("PROVIDER_TIMEOUT_MS", 600000);
+const STREAM_TIMEOUT_MS = envMillis("PROVIDER_STREAM_TIMEOUT_MS", 600000);
 const MAX_ERROR_LENGTH = 400;
 
 export class ProviderError extends Error {
@@ -2884,7 +2884,7 @@ function toolProtocolPrompt(tools) {
 // Tool history arrives in OpenAI shape. A text-only provider cannot read
 // tool_calls or a tool role, so prior calls are replayed as protocol blocks
 // and prior results as user-visible [Tool result] turns.
-function flattenToolHistory(messages) {
+export function flattenToolHistory(messages) {
   const namesById = new Map();
   return (Array.isArray(messages) ? messages : []).map(message => {
     if (message?.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
@@ -2921,7 +2921,7 @@ function flattenToolHistory(messages) {
   });
 }
 
-function withTextToolProtocol(messages, tools) {
+export function withTextToolProtocol(messages, tools) {
   if (!Array.isArray(tools) || tools.length === 0) return messages;
   const prompt = toolProtocolPrompt(tools);
   let attached = false;
@@ -3100,6 +3100,19 @@ function toolsTransportRejected(status, payload) {
   return /\btools?\b|tool_calls?|tool_choice|function[_ ]?calling|tool_use|\bfunctions?\b/i.test(parts.join(" "));
 }
 
+/**
+ * The same decision, asked of an error that has already been classified. A
+ * streaming caller has no payload left in hand — the diagnostic carries the
+ * provider's own wording — and it needs the identical answer, so the wording is
+ * read from there rather than from a second, looser guess.
+ */
+export function isToolContractRejection(error) {
+  if (!(error instanceof ProviderError)) return false;
+  return toolsTransportRejected(error.status, {
+    error: { message: error.diagnostics?.providerMessage || error.message }
+  });
+}
+
 export async function chatCompletion({ baseUrl, apiKey, model, messages, temperature, maxTokens, providerType = "openai_compatible", authMode = "pat", openapiBaseUrl = "", reasoning, requestId = null, attempt = null, tools = null, toolChoice = null, conversationId = null }, signal) {
   const type = normalizeProviderType(providerType);
   const hasTools = Array.isArray(tools) && tools.length > 0;
@@ -3248,7 +3261,7 @@ export async function chatCompletion({ baseUrl, apiKey, model, messages, tempera
   };
 }
 
-export async function startChatCompletionStream({ baseUrl, apiKey, model, messages, temperature, maxTokens, providerType = "openai_compatible", authMode = "pat", openapiBaseUrl = "", reasoning, requestId = null, attempt = null, responseTimeoutMs = null, conversationId = null, tools = null }, signal) {
+export async function startChatCompletionStream({ baseUrl, apiKey, model, messages, temperature, maxTokens, providerType = "openai_compatible", authMode = "pat", openapiBaseUrl = "", reasoning, requestId = null, attempt = null, responseTimeoutMs = null, conversationId = null, tools = null, toolChoice = null }, signal) {
   const type = normalizeProviderType(providerType);
   const anthropic = usesAnthropicApi(baseUrl, model, type);
   const watsonx = !isOpenCodeZenBase(baseUrl) && type === "watsonx";
@@ -3289,10 +3302,10 @@ export async function startChatCompletionStream({ baseUrl, apiKey, model, messag
   }
 
   const body = anthropic
-    ? buildAnthropicRequestBody({ model, messages, temperature, maxTokens, stream: true })
+    ? buildAnthropicRequestBody({ model, messages, temperature, maxTokens, stream: true, tools, toolChoice })
     : watsonx
       ? buildWatsonxRequestBody({ model, messages, temperature, maxTokens, stream: true, projectId: requireWatsonxProjectId(baseUrl) })
-      : buildChatRequestBody({ model, messages, temperature, maxTokens, stream: true, responses, reasoning, streamUsage: isOpenRouterBase(baseUrl) });
+      : buildChatRequestBody({ model, messages, temperature, maxTokens, stream: true, responses, reasoning, tools, toolChoice, streamUsage: isOpenRouterBase(baseUrl) });
 
   let response;
   try {

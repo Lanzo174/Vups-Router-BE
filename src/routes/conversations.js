@@ -4,11 +4,17 @@ import connectToDatabase from "../db.js";
 import Conversation from "../conversation.js";
 import Artifact from "../artifact.js";
 import { requireAuth } from "../middleware.js";
+import { conversationTaskState, tasksForConversations } from "../taskStore.js";
+import { activeChatTurns, liveChatTurnState } from "../chatTurns.js";
 
 const router = Router();
 
 const MAX_HANDOFF_CHARS = 20000;
 const MAX_TITLE_CHARS = 60;
+// The same limits the chat route keeps: a stored conversation stays small
+// enough to read and to keep.
+const MAX_STORED_MESSAGES = 200;
+const MAX_MESSAGE_CHARS = 2000000;
 const MAX_SEARCH_CHARS = 100;
 
 router.use(requireAuth);
@@ -19,6 +25,10 @@ function normalizedTitle(value) {
 
 function escapedRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizedMessageId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(value.trim()) ? value.trim() : "";
 }
 
 function conversationSnippet(conversation, query) {
@@ -103,11 +113,21 @@ router.post("/", async (req, res, next) => {
     const requestedTitle =
       typeof req.body?.title === "string" ? req.body.title.replace(/\s+/g, " ").trim() : "";
     const title = (requestedTitle || "Continued chat").slice(0, MAX_TITLE_CHARS);
+    const messageId = normalizedMessageId(req.body?.messageId);
     await connectToDatabase();
+    // A creation whose answer was lost is retried with the same message id, so
+    // it must name the conversation that already holds it rather than start a
+    // second chat for the same send.
+    if (messageId) {
+      const existing = await Conversation.findOne({ userId: req.userId, "messages.messageId": messageId });
+      if (existing) return res.json({ conversation: serializeConversation(existing) });
+    }
+    const entry = { role: "user", content: handoff };
+    if (messageId) entry.messageId = messageId;
     const conversation = await Conversation.create({
       userId: req.userId,
       title,
-      messages: [{ role: "user", content: handoff }]
+      messages: [entry]
     });
     return res.status(201).json({ conversation: serializeConversation(conversation) });
   } catch (error) {
@@ -136,15 +156,30 @@ router.get("/", async (req, res, next) => {
       .sort({ updatedAt: -1 })
       .limit(50)
       .lean();
+    // The sidebar's thinking indicator reads this, so it is the persisted task
+    // state rather than anything a mounted screen remembers.
+    const tasks = await tasksForConversations({
+      userId: req.userId,
+      conversationIds: conversations.map(conversation => String(conversation._id))
+    });
+    // A chat turn keeps generating after its socket closes and has no task
+    // record, so its live state comes from the turn registry instead. Without
+    // this a chat whose answer is still being written looks idle.
+    const liveTurns = activeChatTurns(req.userId);
     return res.json({
-      conversations: conversations.map(conversation => ({
-        id: String(conversation._id),
-        title: conversation.title,
-        messageCount: conversation.messages?.length ?? 0,
-        createdAt: conversation.createdAt,
-        updatedAt: conversation.updatedAt,
-        ...(query ? { match: conversationSnippet(conversation, query) } : {})
-      }))
+      conversations: conversations.map(conversation => {
+        const id = String(conversation._id);
+        const live = liveTurns.get(id);
+        return {
+          id,
+          title: conversation.title,
+          messageCount: conversation.messages?.length ?? 0,
+          createdAt: conversation.createdAt,
+          updatedAt: conversation.updatedAt,
+          task: conversationTaskState(tasks.get(id)) || liveChatTurnState(live),
+          ...(query ? { match: conversationSnippet(conversation, query) } : {})
+        };
+      })
     });
   } catch (error) {
     return next(error);
@@ -174,6 +209,42 @@ router.patch("/:id", async (req, res, next) => {
         updatedAt: conversation.updatedAt
       }
     });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+// A turn the device produced itself — a model that runs on the user's own
+// computer — is stored in the same conversation as any other turn, and only
+// once: the message id makes a retry safe.
+router.post("/:id/messages", async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: "Invalid conversation ID." });
+    }
+    const role = req.body?.role === "assistant" ? "assistant" : "user";
+    const content = typeof req.body?.content === "string" ? req.body.content : "";
+    if (!content.trim()) return res.status(400).json({ message: "A message needs some text." });
+    if (content.length > MAX_MESSAGE_CHARS) {
+      return res.status(413).json({ message: `A message must be ${MAX_MESSAGE_CHARS} characters or fewer.` });
+    }
+    const messageId = typeof req.body?.messageId === "string" ? req.body.messageId.trim().slice(0, 120) : "";
+    await connectToDatabase();
+    const conversation = await Conversation.findOne({ _id: req.params.id, userId: req.userId })
+      .select("_id messages.messageId")
+      .lean();
+    if (!conversation) return res.status(404).json({ message: "Conversation not found." });
+    const entry = { role, content, createdAt: new Date() };
+    if (messageId) entry.messageId = messageId;
+    // The same message id is never stored twice, so a retry after a lost
+    // answer writes nothing new.
+    if (!messageId || !conversation.messages?.some(message => message.messageId === messageId)) {
+      await Conversation.updateOne(
+        { _id: req.params.id, userId: req.userId },
+        { $push: { messages: { $each: [entry], $slice: -MAX_STORED_MESSAGES } }, $set: { updatedAt: new Date() } }
+      );
+    }
+    return res.status(201).json({ message: { role, content, messageId } });
   } catch (error) {
     return next(error);
   }
@@ -256,7 +327,16 @@ router.get("/:id", async (req, res, next) => {
     await connectToDatabase();
     const conversation = await Conversation.findOne({ _id: req.params.id, userId: req.userId }).lean();
     if (!conversation) return res.status(404).json({ message: "Conversation not found." });
-    return res.json({ conversation: serializeConversation(conversation) });
+    // A chat reopened on any device restores the task it owns from here, so the
+    // screen shows the run that is really happening rather than a fresh one.
+    const tasks = await tasksForConversations({ userId: req.userId, conversationIds: [req.params.id] });
+    const id = String(conversation._id);
+    return res.json({
+      conversation: {
+        ...serializeConversation(conversation),
+        task: conversationTaskState(tasks.get(id)) || liveChatTurnState(activeChatTurns(req.userId).get(id))
+      }
+    });
   } catch (error) {
     return next(error);
   }
