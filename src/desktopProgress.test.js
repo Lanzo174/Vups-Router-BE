@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 
@@ -18,7 +19,12 @@ delete process.env.VUPS_UNDERLYING_MODEL;
 
 const { MongoMemoryServer } = await import("mongodb-memory-server");
 const mongod = await MongoMemoryServer.create();
-process.env.MONGODB_URI = mongod.getUri("vupsrouter_desktop_progress_test");
+// The test runner may execute isolated workers against a shared Mongo
+// instance. A fixed database name lets another worker's TTL cleanup or fixture
+// writes cross the process boundary even though every run id is unique. Keep
+// the database identity unique as well as the document identity.
+const testDatabaseName = `vdp_${randomUUID().replaceAll("-", "")}`;
+process.env.MONGODB_URI = mongod.getUri(testDatabaseName);
 
 const { startFakeProvider, FAKE_API_KEY } = await import("./testUtils/fakeProvider.js");
 const fakeProvider = await startFakeProvider();
@@ -65,7 +71,12 @@ function uniqueEmail() {
 
 function runId(label) {
   counter += 1;
-  return `progress_${label}_${Date.now()}_${counter}`;
+  // Test files are isolated in separate worker processes, but the isolation
+  // strategy can be changed by Node or CI. A timestamp plus a process-local
+  // counter is not a database-global identity under that arrangement and can
+  // make one worker expire another worker's run. Keep the test's lifecycle
+  // assertions intact while making the fixture identity process-independent.
+  return `progress_${label}_${randomUUID()}`;
 }
 
 async function api(path, { method = "GET", body, cookie } = {}) {

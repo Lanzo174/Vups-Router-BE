@@ -187,8 +187,13 @@ export async function stopTaskWorker() {
     // with a lapsed lease, which is exactly what reconciliation recovers.
     entry.controller.abort();
     await markTaskInterrupted(entry.task, "worker_stopped").catch(() => {});
-    inFlight.delete(taskId);
   }
+  // Aborting the provider is asynchronous. Do not report the worker stopped
+  // while executeTask is still unwinding: its catch/finally path can otherwise
+  // race the next reconciliation pass and leave the test (or a real restart)
+  // observing a half-released lease with no recovery acknowledgement.
+  await Promise.allSettled(held.map(([, entry]) => entry.execution).filter(Boolean));
+  for (const [taskId] of held) inFlight.delete(taskId);
   shuttingDown = false;
 }
 
@@ -248,7 +253,9 @@ async function tick() {
       if (!task) break;
       const controller = new AbortController();
       inFlight.set(task.taskId, { task, controller });
-      executeTask(task, controller)
+      const execution = executeTask(task, controller);
+      inFlight.get(task.taskId).execution = execution;
+      execution
         .catch(error => {
           // The record says what happened; an unexpected throw must not become an
           // unhandled rejection that takes the process with it.
