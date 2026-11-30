@@ -539,7 +539,13 @@ const DISPATCH_STATUS_BY_CODE = Object.freeze({
   accepted: "accepted",
   dispatch_timeout: "timeout",
   dispatch_unreachable: "unreachable",
-  dispatch_not_configured: "not_configured"
+  dispatch_not_configured: "not_configured",
+  wake_timeout: "timeout",
+  wake_unreachable: "unreachable",
+  health_unavailable: "rejected",
+  health_rejected: "rejected",
+  wrong_role: "rejected",
+  dispatch_cancelled: "rejected"
 });
 
 /**
@@ -553,8 +559,8 @@ export async function recordDispatchAttempt(taskId, outcome = {}) {
   const status = outcome.ok
     ? "accepted"
     : DISPATCH_STATUS_BY_CODE[outcome.code] || "rejected";
-  await Task.updateOne(
-    { taskId, state: { $nin: TERMINAL_STATES } },
+  const res =   await Task.updateOne(
+    { taskId },
     {
       $inc: { "dispatch.attempts": 1 },
       $set: {
@@ -565,6 +571,7 @@ export async function recordDispatchAttempt(taskId, outcome = {}) {
       }
     }
   );
+  // (debug removed)
   return status;
 }
 

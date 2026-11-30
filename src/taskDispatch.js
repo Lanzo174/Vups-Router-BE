@@ -2,23 +2,9 @@ import { validTaskId } from "./task.js";
 import { recordDispatchAttempt } from "./taskStore.js";
 import { dispatchConfigured, dispatchTimeoutMs, executorDispatchUrl, serviceRole, serviceToServiceSecret, SERVICE_ROLE_HEADER } from "./serviceRole.js";
 
-/**
- * Main's hand-off to the runner (two-backend split, Phase 3/4).
- *
- * This is a *hint*, not a transfer. The task is already a durable row before anything here runs, so
- * a failed, slow, refused or never-sent notification costs nothing but the delay until the runner's
- * own poll: work is never carried by this request, and no code path may lose a task because a socket
- * did not open. That single property is why the split can be added without making durability worse.
- *
- * What it buys is latency. A Render free instance sleeps, and its queue loop polls once a second when
- * awake, so an unattended submission waits for a cold start nobody triggered. One request to the
- * runner's internal endpoint starts the instance and prompts an immediate claim pass.
- *
- * Nothing user-visible is sent: the body is a task id.
- */
-
 const WAKE_PATH = "/api/internal/tasks/wake";
 const CANCEL_PATH = "/api/internal/tasks/cancel";
+const HEALTH_PATH = "/api/health";
 
 export function dispatchEnabled(env = process.env) {
   return serviceRole(env.SERVER_ROLE) !== "executor" && dispatchConfigured(env);
@@ -39,9 +25,16 @@ export function dispatchBackoffCapMs(env = process.env) {
   return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 2000;
 }
 
-// Task ids that have been cancelled while a wake retry loop is still in flight.
-// The loop checks this set before every attempt so a cancellation aborts the
-// hand-off instead of racing it.
+export function wakeTimeoutMs(env = process.env) {
+  const value = Number(env.AI_WAKE_TIMEOUT_MS);
+  return Number.isFinite(value) && value >= 1000 ? Math.floor(value) : 60000;
+}
+
+export function readyTtlMs(env = process.env) {
+  const value = Number(env.AI_READY_TTL_MS);
+  return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 30000;
+}
+
 const cancelledDispatches = new Set();
 
 export function markDispatchCancelled(taskId) {
@@ -50,6 +43,109 @@ export function markDispatchCancelled(taskId) {
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
+}
+
+const wakeState = new Map();
+
+function wakeEntry(base) {
+  let entry = wakeState.get(base);
+  if (!entry) {
+    entry = { readyUntil: 0, promise: null };
+    wakeState.set(base, entry);
+  }
+  return entry;
+}
+
+function resetWakeReadiness(base) {
+  if (base) { const e = wakeState.get(base); if (e) e.readyUntil = 0; }
+  else { for (const e of wakeState.values()) e.readyUntil = 0; }
+}
+
+export function resetWakeState() {
+  wakeState.clear();
+}
+
+async function fetchHealth({ fetchImpl, base, timeoutMs }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const response = await fetchImpl(base + HEALTH_PATH, {
+      method: "GET",
+      headers: { "Accept": "application/json" },
+      signal: controller.signal
+    });
+    let role = "";
+    try {
+      const text = await response.text();
+      const body = text ? JSON.parse(text) : null;
+      role = String(body?.role || "").trim().toLowerCase();
+    } catch {
+      // Non-JSON answer: treat as not ready.
+    }
+    if (!response.ok) {
+      return { ok: false, status: response.status, code: response.status >= 500 ? "health_unavailable" : "health_rejected", role };
+    }
+    if (role !== "executor") {
+      return { ok: false, status: response.status, code: "wrong_role", role };
+    }
+    return { ok: true, status: response.status, code: "ready", role };
+  } catch (error) {
+    return {
+      ok: false,
+      status: 0,
+      code: error?.name === "AbortError" ? "wake_timeout" : "wake_unreachable",
+      role: ""
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function wakeExecutor({ fetchImpl = globalThis.fetch } = {}) {
+  const base = executorDispatchUrl();
+  if (!base) {
+    return { ok: false, status: 0, code: "dispatch_not_configured", role: "" };
+  }
+  const entry = wakeEntry(base);
+  if (Date.now() < entry.readyUntil) {
+    return { ok: true, status: 200, code: "already_ready", role: "executor" };
+  }
+  if (entry.promise) return entry.promise;
+
+  const deadline = Date.now() + wakeTimeoutMs();
+  const promise = (async () => {
+    let last = { ok: false, status: 0, code: "wake_unreachable", role: "" };
+    let attempt = 0;
+    while (Date.now() < deadline) {
+      const remaining = deadline - Date.now();
+      const perAttemptTimeout = Math.min(15000, Math.max(1000, remaining));
+      const outcome = await fetchHealth({ fetchImpl, base, timeoutMs: perAttemptTimeout });
+      last = outcome;
+      if (outcome.ok) {
+        entry.readyUntil = Date.now() + readyTtlMs();
+        return outcome;
+      }
+      if (outcome.code === "wrong_role") {
+        return outcome;
+      }
+      attempt += 1;
+      const backoff = Math.min(5000, 500 * Math.pow(2, Math.max(0, attempt - 1)));
+      const jitter = Math.floor(Math.random() * (backoff + 1));
+      const wait = Math.min(jitter, deadline - Date.now());
+      if (wait <= 0) break;
+      await sleep(wait);
+    }
+    entry.readyUntil = 0;
+    return last;
+  })();
+
+  entry.promise = promise;
+  try {
+    return await promise;
+  } finally {
+    entry.promise = null;
+  }
 }
 
 async function post(path, payload, { fetchImpl = globalThis.fetch, secret = serviceToServiceSecret(), timeoutMs } = {}) {
@@ -62,7 +158,7 @@ async function post(path, payload, { fetchImpl = globalThis.fetch, secret = serv
   const timer = setTimeout(() => controller.abort(), effectiveTimeout);
   timer.unref?.();
   try {
-    const response = await fetchImpl(`${base}${path}`, {
+    const response = await fetchImpl(base + path, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -78,7 +174,6 @@ async function post(path, payload, { fetchImpl = globalThis.fetch, secret = serv
       if (parsed?.code) code = String(parsed.code).slice(0, 60);
     } catch {
       // A non-JSON answer from something in front of the runner still has a status worth keeping.
-      // An empty body keeps the status-derived code above.
     }
     return { ok: response.ok, status: response.status, code };
   } catch (error) {
@@ -92,22 +187,13 @@ async function post(path, payload, { fetchImpl = globalThis.fetch, secret = serv
   }
 }
 
-/**
- * Decide whether a failed hand-off is worth retrying. Transient connection
- * problems, timeouts, rate limiting and eligible server errors are retried;
- * authentication, configuration and other client errors are not, because
- * repeating them cannot change the answer.
- */
 export function isRetryableDispatchOutcome(outcome) {
   if (!outcome || outcome.ok) return false;
-  if (outcome.code === "dispatch_timeout" || outcome.code === "dispatch_unreachable") return true;
-  if (outcome.code === "dispatch_not_configured" || outcome.code === "dispatch_cancelled") return false;
+  if (outcome.code === "dispatch_timeout" || outcome.code === "dispatch_unreachable" || outcome.code === "wake_timeout" || outcome.code === "wake_unreachable" || outcome.code === "health_unavailable") return true;
+  if (outcome.code === "dispatch_not_configured" || outcome.code === "dispatch_cancelled" || outcome.code === "wrong_role" || outcome.code === "health_rejected") return false;
   const status = Number(outcome.status);
   if (status === 429) return true;
   if (status >= 500 && status <= 599) {
-    // Only gateway/availability failures are worth retrying; a 500 from the
-    // peer is treated as a real refusal so a broken handler is not hammered.
-    // 502/503/504/507 and Cloudflare-style 520-524 are retried.
     return status === 502 || status === 503 || status === 504 || status === 507 ||
       (status >= 520 && status <= 524);
   }
@@ -118,28 +204,13 @@ function backoffDelay(attempt) {
   const base = dispatchBackoffBaseMs();
   const cap = dispatchBackoffCapMs();
   const ceiling = Math.min(cap, base * Math.pow(2, Math.max(0, attempt)));
-  // Full jitter: a random value in [0, ceiling].
   return Math.floor(Math.random() * (ceiling + 1));
 }
 
-/**
- * Tell the runner that `taskId` is claimable. Deliberately not awaited by its callers: a submission
- * must not spend the user's request waiting on a second service. The outcome is written to the task
- * so a report can say whether the hand-off was delivered, refused or never sent.
- *
- * A bounded retry loop with exponential backoff handles transient failures (connection refused,
- * timeouts, 429, eligible 5xx) so a sleeping executor is woken once it becomes reachable. Permanent
- * authentication and configuration errors stop immediately. Cancellation aborts the loop.
- */
 export function notifyTaskQueued(taskId, options = {}) {
   return settle("wake", taskId, options);
 }
 
-/**
- * Interrupt a run this process is not holding. The record is already cancelled by the time this
- * happens, so this only shortens the wait - the runner's lease heartbeat reads the same record and
- * stops regardless of whether this call lands.
- */
 export function notifyTaskCancelled(taskId, options = {}) {
   markDispatchCancelled(taskId);
   return settle("cancel", taskId, options);
@@ -154,7 +225,6 @@ async function settle(kind, taskId, options = {}) {
     return outcome;
   }
 
-  // wake
   if (!dispatchEnabled()) {
     await recordHalfConfigured("wake", taskId);
     return { ok: false, status: 0, code: "dispatch_not_configured" };
@@ -164,8 +234,21 @@ async function settle(kind, taskId, options = {}) {
     return { ok: false, status: 0, code: "dispatch_cancelled" };
   }
 
+  const wakeResult = await wakeExecutor({ fetchImpl: options.fetchImpl });
+  if (!wakeResult.ok) {
+    resetWakeReadiness(executorDispatchUrl());
+    await recordDispatchAttempt(taskId, wakeResult).catch(() => {});
+    return wakeResult;
+  }
+
+  if (cancelledDispatches.has(taskId)) {
+    const cancelled = { ok: false, status: 0, code: "dispatch_cancelled" };
+    await recordDispatchAttempt(taskId, cancelled).catch(() => {});
+    return cancelled;
+  }
+
   const maxAttempts = dispatchMaxAttempts();
-  let lastOutcome = { ok: false, status: 0, code: "dispatch_not_configured" };
+  let lastOutcome = wakeResult.ok ? { ok: false, status: 0, code: "dispatch_not_configured" } : wakeResult;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (cancelledDispatches.has(taskId)) {
       lastOutcome = { ok: false, status: 0, code: "dispatch_cancelled" };
@@ -175,22 +258,35 @@ async function settle(kind, taskId, options = {}) {
     const outcome = await post(WAKE_PATH, { taskId }, { ...options, timeoutMs: dispatchTimeoutMs() });
     lastOutcome = outcome;
     await recordDispatchAttempt(taskId, outcome).catch(() => {});
-    if (outcome.ok) return outcome;
+    if (outcome.ok) {
+      const base = executorDispatchUrl();
+      const entry = wakeEntry(base);
+      entry.readyUntil = Date.now() + readyTtlMs();
+      return outcome;
+    }
     if (!isRetryableDispatchOutcome(outcome)) break;
+    if (outcome.code === "dispatch_unreachable" || outcome.code === "dispatch_timeout") {
+      resetWakeReadiness(executorDispatchUrl());
+    }
     if (attempt < maxAttempts - 1) {
       await sleep(backoffDelay(attempt));
+      const reWake = await wakeExecutor({ fetchImpl: options.fetchImpl });
+      if (!reWake.ok && reWake.code === "wrong_role") {
+        resetWakeReadiness(executorDispatchUrl());
+        lastOutcome = reWake;
+        await recordDispatchAttempt(taskId, reWake).catch(() => {});
+        break;
+      }
+      if (reWake.ok) {
+        const base = executorDispatchUrl();
+        const entry = wakeEntry(base);
+        entry.readyUntil = Date.now() + readyTtlMs();
+      }
     }
   }
   return lastOutcome;
 }
 
-/**
- * Name the one misconfiguration that is otherwise invisible: an address was given, so somebody meant
- * to split the deployment, but the key is missing or too weak and nothing will ever be sent.
- *
- * A deployment with neither is the ordinary single-service case and must not pay a database write
- * per task for the privilege of recording that nothing happened.
- */
 async function recordHalfConfigured(kind, taskId) {
   if (kind !== "wake") return false;
   const hasUrl = Boolean(String(process.env.AI_EXECUTION_URL ?? "").trim());
