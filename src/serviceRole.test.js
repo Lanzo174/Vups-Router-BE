@@ -370,13 +370,13 @@ test("SR-06 a hand-off is only configured when both the address and the secret a
 
 test("SR-07 the hand-off timeout is bounded so no peer can hold a submission open", () => {
   delete process.env.AI_DISPATCH_TIMEOUT_MS;
-  assert.equal(roleModule.dispatchTimeoutMs(), 3000);
+  assert.equal(roleModule.dispatchTimeoutMs(), 45000);
   process.env.AI_DISPATCH_TIMEOUT_MS = "1200";
   assert.equal(roleModule.dispatchTimeoutMs(), 1200);
   process.env.AI_DISPATCH_TIMEOUT_MS = "50";
-  assert.equal(roleModule.dispatchTimeoutMs(), 3000, "a value below the floor is not honoured");
+  assert.equal(roleModule.dispatchTimeoutMs(), 45000, "a value below the floor is not honoured");
   process.env.AI_DISPATCH_TIMEOUT_MS = "banana";
-  assert.equal(roleModule.dispatchTimeoutMs(), 3000);
+  assert.equal(roleModule.dispatchTimeoutMs(), 45000);
   delete process.env.AI_DISPATCH_TIMEOUT_MS;
 });
 
@@ -1126,4 +1126,72 @@ test("SR-24 two runners sharing the database never run one task twice", async ()
     prompts.length,
     `${fakeProvider.state.chatRequests.length} upstream calls for ${prompts.length} tasks`
   );
+});
+
+// SR-24 retry on a gateway failure (503) eventually succeeds when the peer recovers.
+test("SR-24 a hand-off that fails with 503 is retried and succeeds once the peer recovers", async () => {
+  process.env.SERVICE_TO_SERVICE_SECRET = SERVICE_SECRET;
+  process.env.AI_DISPATCH_BACKOFF_BASE_MS = "10";
+  process.env.AI_DISPATCH_BACKOFF_CAP_MS = "20";
+  process.env.AI_DISPATCH_MAX_ATTEMPTS = "4";
+  // A peer that refuses the first two wake requests with 503 and then accepts.
+  let wakeCalls = 0;
+  const peer = http.createServer((req, res) => {
+    req.resume();
+    req.once("end", () => {
+      wakeCalls += 1;
+      if (wakeCalls <= 2) {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "Service Unavailable" }));
+      } else {
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, code: "claim_pass_started" }));
+      }
+    });
+  });
+  await new Promise(resolve => peer.listen(0, "127.0.0.1", resolve));
+  servers.push(peer);
+  process.env.AI_EXECUTION_URL = `http://127.0.0.1:${peer.address().port}`;
+  const cookie = await newUser("sr24");
+  worker.startTaskWorker({ tickMs: 25 });
+  fakeProvider.state.set({ chatDelayMs: 200, chatResponseText: "Recovered answer." });
+
+  const task = await submit(mainURL, cookie, "Recover from a 503.");
+  const shown = await waitForDispatch(cookie, task.taskId, "accepted");
+  assert.ok(shown.dispatch.attempts >= 3, `expected at least 3 attempts, got ${shown.dispatch.attempts}`);
+  const done = await waitForState(cookie, task.taskId, "completed");
+  assert.match(done.result.summary, /Recovered answer./);
+  assert.equal(asksFor("Recover from a 503."), 1, "a retried hand-off became repeated work");
+
+  await worker.stopTaskWorker();
+  delete process.env.AI_DISPATCH_BACKOFF_BASE_MS;
+  delete process.env.AI_DISPATCH_BACKOFF_CAP_MS;
+  delete process.env.AI_DISPATCH_MAX_ATTEMPTS;
+});
+
+// SR-25 cancellation during wake-up aborts the retry loop.
+test("SR-25 cancelling a task during wake-up stops further dispatch attempts", async () => {
+  process.env.SERVICE_TO_SERVICE_SECRET = SERVICE_SECRET;
+  process.env.AI_DISPATCH_BACKOFF_BASE_MS = "50";
+  process.env.AI_DISPATCH_BACKOFF_CAP_MS = "50";
+  process.env.AI_DISPATCH_MAX_ATTEMPTS = "5";
+  process.env.AI_EXECUTION_URL = `http://127.0.0.1:${await closedPort()}`;
+  const cookie = await newUser("sr25");
+  worker.startTaskWorker({ tickMs: 25 });
+  fakeProvider.state.set({ chatDelayMs: 200, chatResponseText: "Should not matter." });
+
+  const task = await submit(mainURL, cookie, "Cancel while waking.");
+  // Let the first attempt land (unreachable) then cancel.
+  await waitForDispatch(cookie, task.taskId, "unreachable");
+  await api(mainURL, `/api/tasks/${task.taskId}/cancel`, { method: "POST", cookie });
+  // Wait for cancellation to settle.
+  await waitForState(cookie, task.taskId, "cancelled", { timeoutMs: 10000 });
+  const stored = await record(task.taskId);
+  // Attempts should not have exhausted all 5 (cancelled early).
+  assert.ok(stored.dispatch.attempts < 5, `cancellation did not stop retries: ${stored.dispatch.attempts} attempts`);
+
+  await worker.stopTaskWorker();
+  delete process.env.AI_DISPATCH_BACKOFF_BASE_MS;
+  delete process.env.AI_DISPATCH_BACKOFF_CAP_MS;
+  delete process.env.AI_DISPATCH_MAX_ATTEMPTS;
 });

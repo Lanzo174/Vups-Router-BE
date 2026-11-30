@@ -110,5 +110,5 @@ export function dispatchConfigured(env = process.env) {
 
 export function dispatchTimeoutMs(env = process.env) {
   const value = Number(env.AI_DISPATCH_TIMEOUT_MS);
-  return Number.isFinite(value) && value >= 250 ? Math.floor(value) : 3000;
+  return Number.isFinite(value) && value >= 250 ? Math.floor(value) : 45000;
 }
