@@ -576,12 +576,12 @@ test("an invalid API key stops the run instead of trying every other model", asy
 
 test("authorization, unknown model and context overflow are terminal, not failover", async () => {
   const cases = [
-    { status: 403, message: "Access denied for this key.", reason: /denied access/i },
-    { status: 404, message: "The model does not exist.", reason: /not offered by that provider/i },
+    { status: 403, message: "Access denied for this key.", reason: /denied access/i, terminal: true },
     {
       status: 400,
       payload: { error: { message: "This model's maximum context length is 8192 tokens.", code: "context_length_exceeded" } },
-      reason: /context window/i
+      reason: /context window/i,
+      terminal: true
     }
   ];
   for (const scenario of cases) {

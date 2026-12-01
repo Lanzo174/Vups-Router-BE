@@ -17,7 +17,8 @@ const FAILOVER_CATEGORIES = new Set([
   "network_error",
   "timeout",
   "session_busy",
-  "empty_response"
+  "empty_response",
+  "model_not_offered"
 ]);
 
 const PERMANENT_CATEGORIES = new Set([
@@ -50,7 +51,8 @@ const FAILOVER_CODES = new Set([
   "concurrency_limit",
   "free_quota_exhausted",
   "quota_exhausted",
-  "insufficient_credits"
+  "insufficient_credits",
+  "model_not_offered"
 ]);
 
 const PERMANENT_CODES = new Set([
@@ -102,6 +104,7 @@ const PERMANENT_REASONS = {
   key_decryption_failed: "has an API key that could not be read",
   forbidden: "was denied access by the provider",
   invalid_model: "is not offered by that provider",
+  model_not_offered: "is not available from its provider",
   model_unavailable: "is not offered by that provider",
   context_limit: "cannot fit this conversation in its context window",
   invalid_request: "rejected the request payload",
@@ -150,6 +153,10 @@ export function comboFailoverCategory(error) {
   if (PERMANENT_CATEGORIES.has(category)) return null;
 
   const code = normalizedCode(error);
+  // A model the provider does not actually serve (HTTP 404 "not offered") is a
+  // model-level failure: skip it and try the next selected model. This is not a
+  // global configuration error, so it must not stop the whole Combo run.
+  if (code === "invalid_model" && Number(error?.status) === 404) return "model_not_offered";
   if (PERMANENT_CODES.has(code)) return null;
   if (FAILOVER_CODES.has(code)) return code;
 
