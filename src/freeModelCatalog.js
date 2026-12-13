@@ -73,9 +73,17 @@ function sharedRows(shared) {
 }
 
 function personalRows(config, models, apiKeyMasked = "") {
+  // Workers AI discovery carries no pricing fields, so its text models were
+  // silently filtered out of every free surface (free catalog, Free picker
+  // tab, free model type) and a connected Cloudflare provider looked absent
+  // from chat. Workers AI text models run on the account's free neuron
+  // allocation, so they belong in the free catalog as a free-tier source.
+  // Image models stay out: this catalog feeds chat model selection.
+  const cloudflareFreeTier = config.providerType === "cloudflare_workers_ai";
   return models
-    .filter(model => model && model.free === true && model.restrictedProvider !== true)
+    .filter(model => model && model.restrictedProvider !== true)
     .filter(model => typeof model.id === "string" && model.id.trim())
+    .filter(model => model.free === true || (cloudflareFreeTier && !/flux|stable-diffusion|sd-|image/i.test(model.id)))
     .slice(0, MAX_FREE_MODELS_PER_CONFIG)
     .map(model => ({
       id: model.id.trim(),
@@ -88,7 +96,7 @@ function personalRows(config, models, apiKeyMasked = "") {
       shared: false,
       free: true,
       verifiedFree: true,
-      freeSource: "provider_pricing",
+      freeSource: cloudflareFreeTier && model.free !== true ? "cloudflare_free_tier" : "provider_pricing",
       vision: model.vision === true ? true : model.vision === false ? false : null,
       capabilities: model.capabilities && typeof model.capabilities === "object" ? model.capabilities : null,
       contextLength: model.contextLength ?? model.capabilities?.contextLength ?? null,

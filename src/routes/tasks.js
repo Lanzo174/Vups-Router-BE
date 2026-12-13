@@ -12,6 +12,7 @@ import {
   cancelTask,
   createTask,
   listTasks,
+  recordToolResult,
   requireTask,
   taskDetail,
   taskEventsAfter,
@@ -31,6 +32,7 @@ import { abortTask, persistCancelledTask } from "../taskWorker.js";
 import { notifyTaskCancelled, notifyTaskQueued } from "../taskDispatch.js";
 import { progressText } from "../taskEvents.js";
 import { COMBO_MODEL_ID } from "../comboConfig.js";
+import { isDesktopToolName } from "../desktopTools.js";
 import { persistSubmittedMessage, parseMessageId } from "./chat.js";
 
 /**
@@ -112,6 +114,7 @@ function requestFrom(body, userMessageId = newMessageId()) {
     // model ID. Infer it here so the stored request describes what was chosen.
     combo: body?.combo === true || model === COMBO_MODEL_ID,
     pluginTools: body?.pluginTools === true,
+    desktopTools: body?.desktopTools === true,
     userMessageId,
     assistantMessageId: newMessageId(),
     quotaConsumed: false
@@ -449,6 +452,80 @@ router.post("/:taskId/clarifications/:clarificationId/answer", chatRateLimiter, 
     }
     if (error instanceof TaskStateError) {
       return res.status(409).json({ code: error.code, message: error.message });
+    }
+    return next(error);
+  }
+});
+
+/**
+ * The desktop client's report for one pending tool operation.
+ *
+ * This route never executes a tool and never accepts arguments. It records
+ * exactly one bounded result for an operation the worker is waiting on;
+ * a repeated report is an idempotent duplicate, not a second execution.
+ */
+router.post("/:taskId/tool-results", chatRateLimiter, async (req, res, next) => {
+  try {
+    if (!validTaskId(req.params.taskId)) {
+      return res.status(400).json({ code: "invalid_task_id", message: "That task id is not one this server issued." });
+    }
+    const operationId = textBody(req.body?.operationId, 80);
+    if (!operationId) {
+      return res.status(400).json({ code: "invalid_tool_result", message: "A tool result needs an operation id." });
+    }
+    if (typeof req.body?.ok !== "boolean") {
+      return res.status(400).json({ code: "invalid_tool_result", message: "A tool result needs an ok flag." });
+    }
+    const rawResult = typeof req.body?.result === "string"
+      ? req.body.result
+      : req.body?.result === undefined || req.body?.result === null
+        ? ""
+        : JSON.stringify(req.body.result);
+    if (rawResult.length > 20000) {
+      return res.status(400).json({
+        code: "tool_result_too_large",
+        message: "The tool result is larger than VupsRouter can store. Report a bounded summary instead."
+      });
+    }
+    const code = textBody(req.body?.code, 60);
+
+    await connectToDatabase();
+    const task = await requireTask({ taskId: req.params.taskId, userId: req.userId });
+    const operation = (task.toolOperations || []).find(row => row.operationId === operationId);
+    if (!operation) {
+      return res.status(404).json({ code: "tool_operation_not_found", message: "That tool operation does not exist on this task." });
+    }
+    if (!isDesktopToolName(operation.tool)) {
+      return res.status(400).json({ code: "tool_not_available", message: "That tool is not available for a desktop result." });
+    }
+    if (["completed", "failed", "denied", "cancelled", "unknown"].includes(operation.status)) {
+      return res.json({ ...taskDetailField(task), duplicate: true });
+    }
+    if (task.state !== "executing_tool") {
+      return res.status(409).json({
+        code: "state_conflict",
+        message: `This task is ${task.state}; it is not waiting for a tool result.`
+      });
+    }
+
+    const recorded = await recordToolResult(task, operationId, {
+      result: rawResult,
+      ok: req.body.ok,
+      code
+    });
+    const current = await requireTask({ taskId: req.params.taskId, userId: req.userId });
+    const currentOperation = (current.toolOperations || []).find(row => row.operationId === operationId);
+    const duplicate = !recorded && ["completed", "failed", "denied", "cancelled", "unknown"].includes(currentOperation?.status);
+    if (!recorded && !duplicate) {
+      return res.status(409).json({
+        code: "state_conflict",
+        message: "This tool operation is no longer waiting for a result."
+      });
+    }
+    return res.json({ ...taskDetailField(current), duplicate });
+  } catch (error) {
+    if (error instanceof TaskNotFoundError) {
+      return res.status(404).json({ code: "task_not_found", message: error.message });
     }
     return next(error);
   }

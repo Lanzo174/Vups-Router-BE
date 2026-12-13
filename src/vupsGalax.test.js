@@ -4,6 +4,7 @@ import { test } from "node:test";
 process.env.NODE_ENV = "test";
 
 const {
+  vupsChatConfigured,
   vupsExecutionConfiguration,
   vupsMaxOutputTokens,
   vupsProviderForChat,
@@ -46,6 +47,38 @@ function withEnv(values, run) {
     }
   }
 }
+
+test("vupsChatConfigured reports a usable dedicated VUPS chat configuration", () => {
+  withEnv(
+    {
+      VUPS_BASE_URL: "https://vups.example.com/v1",
+      VUPS_API_KEY: "vups-key",
+      VUPS_UNDERLYING_MODEL: "vups-private-model"
+    },
+    () => {
+      assert.equal(vupsChatConfigured(), true);
+    }
+  );
+});
+
+test("vupsChatConfigured is false when no chat provider is configured", () => {
+  withEnv({}, () => {
+    assert.equal(vupsChatConfigured(), false);
+  });
+});
+
+test("vupsChatConfigured is false when the configured base URL is invalid", () => {
+  withEnv(
+    {
+      VUPS_BASE_URL: "not-a-url",
+      VUPS_API_KEY: "vups-key",
+      VUPS_UNDERLYING_MODEL: "vups-private-model"
+    },
+    () => {
+      assert.equal(vupsChatConfigured(), false);
+    }
+  );
+});
 
 test("dedicated VUPS configuration takes precedence over OpenRouter", () => {
   withEnv(

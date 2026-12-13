@@ -23,6 +23,19 @@ function json(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
+function fakeToolCallRows(calls) {
+  return calls.map((call, index) => ({
+    id: call.id || `fake_call_${index}`,
+    type: "function",
+    function: {
+      name: call.name,
+      arguments: typeof call.arguments === "string"
+        ? call.arguments
+        : JSON.stringify(call.args ?? call.arguments ?? {})
+    }
+  }));
+}
+
 export async function startFakeProvider() {
   const state = {
     chatRequests: [],
@@ -321,9 +334,29 @@ export async function startFakeProvider() {
         const custom = typeof state.behavior.chatResponder === "function"
           ? state.behavior.chatResponder(body, model)
           : null;
-        const content = typeof custom === "string"
-          ? custom
-          : state.behavior.chatResponseText ?? `Echo from ${model}: ${body.messages.at(-1)?.content ?? ""}`;
+        if (custom && typeof custom === "object" && Array.isArray(custom.toolCalls) && custom.toolCalls.length > 0) {
+          return json(res, 200, {
+            id: "chatcmpl-fake",
+            model,
+            choices: [{
+              index: 0,
+              message: {
+                role: "assistant",
+                content: custom.content ?? null,
+                tool_calls: fakeToolCallRows(custom.toolCalls)
+              },
+              finish_reason: "tool_calls"
+            }]
+          });
+        }
+        let content;
+        if (typeof custom === "string") {
+          content = custom;
+        } else if (custom && typeof custom === "object") {
+          content = String(custom.content ?? "");
+        } else {
+          content = state.behavior.chatResponseText ?? `Echo from ${model}: ${body.messages.at(-1)?.content ?? ""}`;
+        }
         return json(res, 200, {
           id: "chatcmpl-fake",
           model,
@@ -414,7 +447,41 @@ export async function startFakeProvider() {
       const streamed = typeof state.behavior.chatResponder === "function"
         ? state.behavior.chatResponder(body, model)
         : null;
-      const streamText = typeof streamed === "string" ? streamed : state.behavior.chatResponseText;
+      if (streamed && typeof streamed === "object" && Array.isArray(streamed.toolCalls) && streamed.toolCalls.length > 0) {
+        const frame = delta => `data: ${JSON.stringify({ id: "chatcmpl-fake", model, choices: [{ delta, finish_reason: null }] })}\n\n`;
+        const rows = fakeToolCallRows(streamed.toolCalls);
+        const preamble = typeof streamed.content === "string" ? streamed.content : "";
+        for (const chunk of preamble.match(/[\s\S]{1,240}/g) || []) {
+          res.write(frame({ content: chunk }));
+          await new Promise(resolve => setTimeout(resolve, state.behavior.streamChunkDelayMs));
+        }
+        rows.forEach((row, index) => {
+          const args = row.function.arguments;
+          const split = Math.ceil(args.length / 2);
+          res.write(frame({
+            tool_calls: [{
+              index,
+              id: row.id,
+              type: "function",
+              function: { name: row.function.name, arguments: "" }
+            }]
+          }));
+          res.write(frame({ tool_calls: [{ index, function: { arguments: args.slice(0, split) } }] }));
+          res.write(frame({ tool_calls: [{ index, function: { arguments: args.slice(split) } }] }));
+        });
+        res.write(`data: ${JSON.stringify({ id: "chatcmpl-fake", model, choices: [{ delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      let streamText;
+      if (typeof streamed === "string") {
+        streamText = streamed;
+      } else if (streamed && typeof streamed === "object" && streamed.content !== undefined) {
+        streamText = String(streamed.content ?? "");
+      } else {
+        streamText = state.behavior.chatResponseText;
+      }
       const chunks = streamText
         ? streamText.match(/[\s\S]{1,240}/g) || [""]
         : ["Hello ", "from ", `${model}`, "!"];

@@ -172,7 +172,7 @@ export async function streamTaskAnswer(request, { signal, onText = null } = {}) 
     toolCalls = parsed.toolCalls;
   }
   if (!text && toolCalls.length === 0) {
-    throw finishReason === "length"
+    const emptyError = finishReason === "length"
       ? new ProviderError(
           reasoningChars > 0
             ? "The model spent its whole output budget reasoning before writing an answer. Raise the maximum output tokens, or choose a model that reasons less."
@@ -181,6 +181,14 @@ export async function streamTaskAnswer(request, { signal, onText = null } = {}) 
           "output_limit"
         )
       : new ProviderError("The provider returned an empty response. Check the model ID and try again.", null, "empty_response");
+    emptyError.responseShape = {
+      finishReason: finishReason || null,
+      choiceCount: null,
+      contentKind: "empty",
+      toolCallCount: 0,
+      streamed: true
+    };
+    throw emptyError;
   }
 
   return {

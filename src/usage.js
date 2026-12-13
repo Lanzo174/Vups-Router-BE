@@ -43,27 +43,63 @@ function today() {
   return new Date().toISOString().slice(0, 10);
 }
 
-export async function consumeDailyQuota(userId) {
+/**
+ * Daily quota is enforced per provider-config bucket, not per account: one
+ * exhausted provider must never block the user's other configured models
+ * (Combo Brain failover depends on trying the next eligible provider).
+ * The legacy account counter still tracks total consumption for display.
+ * `bucket` may be a configId/providerId or "account" for the shared pool.
+ */
+export async function consumeDailyQuota(userId, bucket = "account") {
   const day = today();
+  const bucketKey = String(bucket || "account");
   await User.updateOne(
     { _id: userId, "aiUsage.day": { $ne: day } },
-    { $set: { "aiUsage.day": day, "aiUsage.count": 0 } }
+    { $set: { "aiUsage.day": day, "aiUsage.count": 0, "aiUsage.buckets": {} } }
   );
-  const user = await User.findOneAndUpdate(
-    { _id: userId },
-    { $inc: { "aiUsage.count": 1 } },
-    { returnDocument: "after", projection: "aiUsage" }
-  );
+  if (bucketKey === "account") {
+    const user = await User.findOneAndUpdate(
+      { _id: userId },
+      {
+        $inc: { "aiUsage.count": 1, "aiUsage.buckets.account.count": 1 },
+        $set: { "aiUsage.buckets.account.day": day }
+      },
+      { returnDocument: "after", projection: "aiUsage" }
+    );
+    const quota = dailyQuota();
+    const used = user?.aiUsage?.count ?? 0;
+    if (used > quota) {
+      await User.updateOne(
+        { _id: userId },
+        { $inc: { "aiUsage.count": -1, "aiUsage.buckets.account.count": -1 } }
+      );
+      throw new UsageError(
+        `Daily AI request limit reached (${quota} per day). The limit resets at midnight UTC.`,
+        "quota_exceeded"
+      );
+    }
+    return { used, quota, bucket: bucketKey };
+  }
+
+  const current = await User.findById(userId).select("aiUsage").lean();
+  const existing = current?.aiUsage?.buckets?.[bucketKey];
+  const bucketDay = existing?.day === day ? existing : { day, count: 0 };
   const quota = dailyQuota();
-  const used = user?.aiUsage?.count ?? 0;
-  if (used > quota) {
-    await User.updateOne({ _id: userId }, { $inc: { "aiUsage.count": -1 } });
+  if (bucketDay.count + 1 > quota) {
     throw new UsageError(
-      `Daily AI request limit reached (${quota} per day). The limit resets at midnight UTC.`,
+      `Daily AI request limit reached for this provider (${quota} per day). The limit resets at midnight UTC.`,
       "quota_exceeded"
     );
   }
-  return { used, quota };
+  const updated = await User.findOneAndUpdate(
+    { _id: userId },
+    {
+      $inc: { "aiUsage.count": 1, [`aiUsage.buckets.${bucketKey}.count`]: 1 },
+      $set: { [`aiUsage.buckets.${bucketKey}.day`]: day }
+    },
+    { returnDocument: "after", projection: "aiUsage" }
+  );
+  return { used: updated?.aiUsage?.buckets?.[bucketKey]?.count ?? bucketDay.count + 1, quota, bucket: bucketKey };
 }
 
 export async function usageForEmail(email) {

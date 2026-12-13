@@ -42,7 +42,7 @@ const providerConfigSchema = new mongoose.Schema({
   provider: { type: String, required: true, trim: true, maxlength: 80 },
   providerType: {
     type: String,
-    enum: ["openai_compatible", "openai_responses", "anthropic_compatible", "azure_openai", "watsonx", "local_gateway", "native", "qoder_cloud_agents"],
+    enum: ["openai_compatible", "openai_responses", "anthropic_compatible", "azure_openai", "watsonx", "local_gateway", "native", "qoder_cloud_agents", "cloudflare_workers_ai", "pollinations"],
     default: "openai_compatible"
   },
   baseUrl: { type: String, required: true, trim: true, maxlength: 500 },
@@ -57,6 +57,11 @@ const providerConfigSchema = new mongoose.Schema({
   // not explicitly saved, without trusting a client-supplied model ID.
   freeModels: { type: [String], default: [] },
   freeModelsAt: { type: Date, default: null },
+  // Verified per-model capabilities captured during provider discovery
+  // (keyed by model id), e.g. { imageGeneration: true } for models the
+  // provider itself classified as image generation. Routing reads this
+  // instead of guessing from model names.
+  modelCapabilities: { type: mongoose.Schema.Types.Mixed, default: undefined },
   defaultModel: { type: String, trim: true, maxlength: 200, default: "" },
   enabled: { type: Boolean, default: true },
   active: { type: Boolean, default: false },

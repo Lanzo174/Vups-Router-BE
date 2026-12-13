@@ -29,7 +29,7 @@ function dataUrl(base64, mimeType) {
   return `data:${mimeType};base64,${base64}`;
 }
 
-function detectImageMime(bytes) {
+export function detectImageMime(bytes) {
   if (bytes.length >= 8 &&
     bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
     bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
@@ -165,7 +165,7 @@ async function readBinaryResponse(response) {
   return Buffer.concat(chunks, total);
 }
 
-async function parseSuccessfulResponse(response) {
+async function parseSuccessfulResponse(response, model = IMAGE_GENERATION_MODEL) {
   const contentType = (response.headers.get("content-type") || "").toLowerCase();
   if (contentType.startsWith("image/")) {
     const buffer = await readBinaryResponse(response);
@@ -179,7 +179,7 @@ async function parseSuccessfulResponse(response) {
     return {
       image: dataUrl(buffer.toString("base64"), mimeType),
       mimeType,
-      model: IMAGE_GENERATION_MODEL
+      model
     };
   }
 
@@ -195,7 +195,7 @@ async function parseSuccessfulResponse(response) {
   return {
     image: decoded.image,
     mimeType: decoded.mimeType,
-    model: IMAGE_GENERATION_MODEL
+    model
   };
 }
 
@@ -209,14 +209,15 @@ export function assertImageGenerationConfigured() {
   }
 }
 
-export async function generateImage(prompt, signal = null) {
-  assertImageGenerationConfigured();
-  const accountId = envText("CLOUDFLARE_ACCOUNT_ID");
-  const apiToken = envText("CLOUDFLARE_API_TOKEN");
+export async function generateImage(prompt, signal = null, credentials = null) {
+  const accountId = credentials?.accountId || envText("CLOUDFLARE_ACCOUNT_ID");
+  const apiToken = credentials?.apiToken || envText("CLOUDFLARE_API_TOKEN");
+  const model = credentials?.model || IMAGE_GENERATION_MODEL;
+  if (!accountId || !apiToken) assertImageGenerationConfigured();
   const baseUrl = (envText("CLOUDFLARE_AI_BASE_URL") || CLOUDFLARE_AI_BASE_URL).replace(/\/+$/, "");
   let url;
   try {
-    url = `${new URL(baseUrl).toString().replace(/\/+$/, "")}/accounts/${encodeURIComponent(accountId)}/ai/run/${IMAGE_GENERATION_MODEL}`;
+    url = `${new URL(baseUrl).toString().replace(/\/+$/, "")}/accounts/${encodeURIComponent(accountId)}/ai/run/${model}`;
   } catch {
     throw new ImageGenerationError(
       "The server's Cloudflare Workers AI endpoint is invalid. Ask the administrator to verify CLOUDFLARE_AI_BASE_URL.",
@@ -265,7 +266,7 @@ export async function generateImage(prompt, signal = null) {
   }
 
   try {
-    return await parseSuccessfulResponse(response);
+    return await parseSuccessfulResponse(response, model);
   } catch (error) {
     if (error instanceof ImageGenerationError) throw error;
     if (signal?.aborted) throw cancelled();
@@ -278,4 +279,210 @@ export async function generateImage(prompt, signal = null) {
       "image_generation_unreachable"
     );
   }
+}
+
+export const POLLINATIONS_DEFAULT_IMAGE_MODEL = "black-forest-labs/flux.1-schnell";
+
+export function cloudflareAccountIdFromBaseUrl(baseUrl) {
+  const match = /\/accounts\/([^/]+)\/?$/.exec(String(baseUrl || ""));
+  return match?.[1] || "";
+}
+
+function configuredImageModel(configured) {
+  return configured && /flux|stable-diffusion|sd-|image/i.test(configured.model || "")
+    ? configured.model
+    : undefined;
+}
+
+/**
+ * Generate with an account's saved Cloudflare/Pollinations provider when one
+ * is configured (the normal chat path), falling back to the server
+ * environment Cloudflare setup only when the account has neither. Shared by
+ * the HTTP image route and the chat worker so both paths behave identically.
+ */
+const CLOUDFLARE_FALLBACK_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-9b";
+
+function isRetryableImageFailure(error) {
+  const status = Number(error?.status);
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+export async function generateConfiguredImage(prompt, signal = null, configured = null) {
+  const imageModel = configuredImageModel(configured);
+  if (configured?.type === "pollinations") {
+    return generatePollinationsImage(prompt, { apiKey: configured.apiKey, model: imageModel }, signal);
+  }
+  if (configured) {
+    const credentials = {
+      accountId: cloudflareAccountIdFromBaseUrl(configured.baseUrl),
+      apiToken: configured.apiKey,
+      model: imageModel
+    };
+    try {
+      return await generateImage(prompt, signal, credentials);
+    } catch (error) {
+      // Sequential fallback: one image model being rate-limited or down must
+      // not fail the turn when another configured image model can answer.
+      const attempted = imageModel || IMAGE_GENERATION_MODEL;
+      if (!isRetryableImageFailure(error) || attempted === CLOUDFLARE_FALLBACK_IMAGE_MODEL || signal?.aborted) {
+        throw error;
+      }
+      return generateImage(prompt, signal, { ...credentials, model: CLOUDFLARE_FALLBACK_IMAGE_MODEL });
+    }
+  }
+  return generateImage(prompt, signal);
+}
+
+/**
+ * Pollinations image generation through the documented media endpoint:
+ * GET https://gen.pollinations.ai/image/{prompt}?model=... with the secret
+ * key in the Authorization header only (never in the URL). Returns the
+ * actual bytes as a data URL through the same shape as generateImage.
+ */
+export async function generatePollinationsImage(prompt, { apiKey = "", model = "" } = {}, signal = null) {
+  const key = String(apiKey || "").trim();
+  if (key.startsWith("pk_")) {
+    throw new ImageGenerationError(
+      "Pollinations app keys (pk_) cannot authenticate generation. Use a secret key (sk_) from enter.pollinations.ai/keys.",
+      401,
+      "image_generation_auth_failed"
+    );
+  }
+  const chosenModel = String(model || "").trim() || POLLINATIONS_DEFAULT_IMAGE_MODEL;
+  const url = `https://gen.pollinations.ai/image/${encodeURIComponent(prompt)}?model=${encodeURIComponent(chosenModel)}`;
+  const cancelled = () => new ImageGenerationError("Image generation was cancelled.", 499, "cancelled");
+  if (signal?.aborted) throw cancelled();
+  const timeout = AbortSignal.timeout(timeoutMs());
+  const requestSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Accept: "image/*",
+        ...(key ? { Authorization: `Bearer ${key}` } : {})
+      },
+      signal: requestSignal
+    });
+  } catch (error) {
+    if (signal?.aborted) throw cancelled();
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+      throw new ImageGenerationError("Image generation timed out. Try again.", 504, "image_generation_timeout");
+    }
+    throw new ImageGenerationError("The server could not reach Pollinations. Try again later.", 502, "image_generation_unreachable");
+  }
+  if (!response.ok) {
+    await response.text().catch(() => "");
+    if (response.status === 401 || response.status === 403) {
+      throw new ImageGenerationError(
+        "Pollinations rejected the API key. Use a secret key (sk_) with generation permission for this model.",
+        response.status,
+        "image_generation_auth_failed"
+      );
+    }
+    if (response.status === 402) {
+      throw new ImageGenerationError(
+        "Pollinations reported insufficient balance for this generation. Add balance or choose another model.",
+        402,
+        "image_generation_balance"
+      );
+    }
+    if (response.status === 429) {
+      throw new ImageGenerationError("Pollinations is rate-limiting image generation right now. Try again later.", 429, "image_generation_rate_limited");
+    }
+    throw new ImageGenerationError("Pollinations could not generate that image. Try again later.", 502, "image_generation_failed");
+  }
+  const buffer = await readBinaryResponse(response);
+  if (buffer.length === 0) {
+    throw new ImageGenerationError("Pollinations returned an empty image.", 502, "image_generation_empty");
+  }
+  const mimeType = detectImageMime(buffer);
+  if (!mimeType) {
+    throw new ImageGenerationError("Pollinations returned data that is not a supported image.", 502, "image_generation_invalid_response");
+  }
+  return { image: dataUrl(buffer.toString("base64"), mimeType), mimeType, model: chosenModel };
+}
+
+/**
+ * OpenRouter image generation (POST /images/generations) for models the
+ * provider itself advertises with imageGeneration capability. Accepts the
+ * documented response shapes (b64_json or a hosted URL) and validates the
+ * resulting bytes exactly like the other adapters.
+ */
+export async function generateOpenRouterImage(prompt, { baseUrl = "", apiKey = "", model = "" } = {}, signal = null) {
+  const chosenModel = String(model || "").trim();
+  if (!chosenModel) {
+    throw new ImageGenerationError("No OpenRouter image model was selected.", 400, "image_generation_rejected");
+  }
+  const base = String(baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
+  const url = `${base}/images/generations`;
+  const cancelled = () => new ImageGenerationError("Image generation was cancelled.", 499, "cancelled");
+  if (signal?.aborted) throw cancelled();
+  const timeout = AbortSignal.timeout(timeoutMs());
+  const requestSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify({ model: chosenModel, prompt }),
+      signal: requestSignal
+    });
+  } catch (error) {
+    if (signal?.aborted) throw cancelled();
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+      throw new ImageGenerationError("Image generation timed out. Try again.", 504, "image_generation_timeout");
+    }
+    throw new ImageGenerationError("The server could not reach OpenRouter image generation. Try again later.", 502, "image_generation_unreachable");
+  }
+  if (!response.ok) {
+    await readJsonResponse(response).catch(() => null);
+    if (response.status === 401 || response.status === 403) {
+      throw new ImageGenerationError("OpenRouter rejected the API key for image generation.", response.status, "image_generation_auth_failed");
+    }
+    if (response.status === 402) {
+      throw new ImageGenerationError("OpenRouter reported insufficient balance for this image model.", 402, "image_generation_balance");
+    }
+    if (response.status === 429) {
+      throw new ImageGenerationError("OpenRouter is rate-limiting image generation right now. Try again later.", 429, "image_generation_rate_limited");
+    }
+    if (response.status === 400 || response.status === 422) {
+      throw new ImageGenerationError("OpenRouter rejected that image prompt or model.", response.status, "image_generation_rejected");
+    }
+    throw new ImageGenerationError("OpenRouter could not generate that image. Try again later.", 502, "image_generation_failed");
+  }
+  const payload = await readJsonResponse(response).catch(() => null);
+  const first = Array.isArray(payload?.data) ? payload.data[0] : (Array.isArray(payload?.images) ? payload.images[0] : null);
+  const b64 = first?.b64_json || first?.b64 || payload?.result?.image;
+  if (typeof b64 === "string" && b64) {
+    const decoded = decodeImage(b64);
+    return { image: decoded.image, mimeType: decoded.mimeType, model: chosenModel, bytes: decoded.bytes };
+  }
+  const hostedUrl = first?.url || first?.image_url?.url || first?.image_url;
+  if (typeof hostedUrl === "string" && hostedUrl) {
+    let imageResponse;
+    try {
+      imageResponse = await fetch(hostedUrl, { signal: requestSignal });
+    } catch (error) {
+      if (signal?.aborted) throw cancelled();
+      throw new ImageGenerationError("The generated image could not be retrieved. Try again later.", 502, "image_generation_unreachable");
+    }
+    if (!imageResponse.ok) {
+      throw new ImageGenerationError("The generated image could not be retrieved. Try again later.", 502, "image_generation_failed");
+    }
+    const buffer = await readBinaryResponse(imageResponse);
+    if (buffer.length === 0) {
+      throw new ImageGenerationError("OpenRouter returned an empty image.", 502, "image_generation_empty");
+    }
+    const mimeType = detectImageMime(buffer);
+    if (!mimeType) {
+      throw new ImageGenerationError("OpenRouter returned data that is not a supported image.", 502, "image_generation_invalid_response");
+    }
+    return { image: dataUrl(buffer.toString("base64"), mimeType), mimeType, model: chosenModel, bytes: buffer.length };
+  }
+  throw new ImageGenerationError("OpenRouter returned no image data.", 502, "image_generation_empty");
 }

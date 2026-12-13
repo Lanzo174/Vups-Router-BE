@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 import connectToDatabase from "../db.js";
 import Conversation from "../conversation.js";
 import { chatRateLimiter, modelCheckRateLimiter, requireAuth, settingsRateLimiter } from "../middleware.js";
-import { acquireSlot, consumeDailyQuota, releaseSlot, UsageError } from "../usage.js";
+import { acquireSlot, releaseSlot } from "../usage.js";
 import { saveWarningFor, writeSseEvent } from "../chatTerminal.js";
 import { parseMessageId, persistConversation } from "./chat.js";
 import ComboConfig, {
@@ -16,6 +16,7 @@ import ComboConfig, {
 import { comboCatalogForUser, descriptorFromCatalog } from "../comboCatalog.js";
 import { ComboCancelledError, runAvailabilityChecks, runModelTest } from "../comboAvailability.js";
 import { COMBO_EXECUTION, ComboError, runComboChat } from "../comboOrchestrator.js";
+import { isGreetingOnlyRequest } from "../agent/intentGate.js";
 
 const router = Router();
 
@@ -88,9 +89,13 @@ function canonicalSelection(input, catalog) {
     const normalized = sanitizeSelectedModel(raw);
     if (!normalized) return { error: "One of the selected models is invalid. Refresh the model list." };
     const canonical = byKey.get(normalized.key) || byKey.get(comboModelKey(normalized));
-    if (!canonical) {
-      return { error: `"${normalized.label}" is no longer available. Refresh the model list and select it again.` };
-    }
+    // A well-formed descriptor whose model is no longer in the catalogue is
+    // stale (its provider was deleted or rebuilt under a new configuration,
+    // or the model was retired). Drop it instead of rejecting the whole save:
+    // one stale entry must never poison every later selection the user makes.
+    // The saved configuration returned to the client omits it, so the drop is
+    // visible rather than silent.
+    if (!canonical) continue;
     if (seen.has(canonical.key)) continue;
     seen.add(canonical.key);
     const { available, sharedStatus, group, ...descriptor } = canonical;
@@ -316,13 +321,9 @@ router.post("/chat", chatRateLimiter, async (req, res, next) => {
         code: "concurrency_limit"
       });
     }
-    try {
-      await consumeDailyQuota(req.userId);
-    } catch (error) {
-      releaseSlot(req.userId);
-      if (error instanceof UsageError) return res.status(429).json({ message: error.message, code: error.code });
-      throw error;
-    }
+    // No upfront account quota here: the orchestrator consumes per
+    // provider-config bucket per attempt, so one exhausted provider bucket
+    // fails over to the next eligible model instead of blocking the request.
 
     const controller = new AbortController();
     let clientAborted = false;
@@ -356,10 +357,16 @@ router.post("/chat", chatRateLimiter, async (req, res, next) => {
       selectedCount: config.selected.length,
       execution: COMBO_EXECUTION
     });
+    // A greeting-only turn is answered as only a greeting: the payload is
+    // the current user message alone, never the prior conversation. The
+    // stored transcript (persistConversation below) keeps the full history.
+    const runMessages = isGreetingOnlyRequest(messages.at(-1)?.content)
+      ? [messages.at(-1)]
+      : messages;
     const result = await runComboChat({
       userId: req.userId,
       config,
-      messages,
+      messages: runMessages,
       signal: controller.signal,
       onEvent: event => sendEvent(res, event)
     });

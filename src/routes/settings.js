@@ -21,6 +21,7 @@ import { SHARED_OWNER_LABEL, sharedModelStatus } from "../sharedModel.js";
 import { checkOmniRoute, omnirouteModelRows, publicOmniRouteStatus } from "../omniroute.js";
 import { freeModelCatalogForUser } from "../freeModelCatalog.js";
 import { modelTypeForUser, normalizeModelType, preserveFirstProviderModelType } from "../modelType.js";
+import ComboConfig from "../comboConfig.js";
 
 const router = Router();
 
@@ -39,6 +40,7 @@ function publicConfig(config) {
       provider: "",
       providerType: "openai_compatible",
       baseUrl: "",
+      accountId: "",
       authMode: "pat",
       openapiBaseUrl: "",
       model: "",
@@ -58,6 +60,7 @@ function publicConfig(config) {
     provider: config.provider,
     providerType: config.providerType || "openai_compatible",
     baseUrl: config.baseUrl,
+    accountId: (config.providerType || "") === "cloudflare_workers_ai" ? cloudflareAccountIdFromBaseUrl(config.baseUrl) : "",
     authMode: config.authMode || "pat",
     openapiBaseUrl: config.openapiBaseUrl || "",
     model: config.model || "",
@@ -187,6 +190,25 @@ function sanitizeProviderId(value) {
   return PROVIDER_ID_PATTERN.test(candidate) ? candidate : "";
 }
 
+export function cloudflareAccountIdFromBaseUrl(baseUrl) {
+  const match = /\/accounts\/([^/]+)\/?$/.exec(String(baseUrl || ""));
+  return match?.[1] || "";
+}
+
+/** Cloudflare stores its account scope in the base URL
+ * (`.../client/v4/accounts/{accountId}`), so saving needs the account ID
+ * the user typed — or the one already encoded in a saved base URL. */
+function cloudflareBaseForInput(input, existing, providerType, normalizedBaseUrl) {
+  if (providerType !== "cloudflare_workers_ai") return { baseUrl: normalizedBaseUrl };
+  const accountId = String(
+    input.accountId || cloudflareAccountIdFromBaseUrl(normalizedBaseUrl) || cloudflareAccountIdFromBaseUrl(existing?.baseUrl) || ""
+  ).trim();
+  if (!/^[a-z0-9-]{8,64}$/i.test(accountId)) {
+    return { error: "Enter your Cloudflare account ID (from the Workers AI dashboard) to save this provider." };
+  }
+  return { baseUrl: `https://api.cloudflare.com/client/v4/accounts/${accountId}` };
+}
+
 function qoderSettingsForInput(input, existing, providerType, normalizedBaseUrl) {
   if (providerType !== "qoder_cloud_agents") return { authMode: "pat", openapiBaseUrl: "" };
   if (input.authMode !== undefined && !["pat", "service_account"].includes(input.authMode)) {
@@ -262,12 +284,14 @@ function buildProviderUpdate(input, existing) {
   const qoder = qoderSettingsForInput(input, existing, providerType, normalizedBaseUrl);
   if (qoder.error) return { error: qoder.error };
   const { authMode, openapiBaseUrl } = qoder;
+  const cloudflare = cloudflareBaseForInput(input, existing, providerType, normalizedBaseUrl);
+  if (cloudflare.error) return { error: cloudflare.error };
 
   const update = {
     providerId: sanitizeProviderId(input.providerId) || providerIdFromName(input.provider),
     provider: input.provider.trim(),
     providerType,
-    baseUrl: normalizedBaseUrl,
+    baseUrl: cloudflare.baseUrl,
     authMode,
     openapiBaseUrl,
     model: typeof input.model === "string" ? input.model.trim() : existing?.model || ""
@@ -356,17 +380,42 @@ function savedModelRows(config) {
 async function persistDiscoveredModels(userId, config, entries) {
   if (!config?._id) return 0;
   const discovered = discoveredModelIds(entries);
-  if (discovered.length === 0) return 0;
+  // Verified capability metadata from this discovery (provider-classified
+  // tasks/modalities) is persisted alongside the ids so routing never has
+  // to guess from model names later.
+  const discoveredCaps = {};
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const id = typeof entry?.id === "string" ? entry.id.trim() : "";
+    const caps = entry?.capabilities;
+    if (id && caps && typeof caps === "object" && !Array.isArray(caps) && Object.keys(caps).length > 0) {
+      discoveredCaps[id] = caps;
+    }
+  }
+  const mergedCaps = Object.keys(discoveredCaps).length > 0
+    ? { ...(config.modelCapabilities || {}), ...discoveredCaps }
+    : null;
+  if (discovered.length === 0) {
+    if (mergedCaps) {
+      await ProviderConfig.updateOne(
+        { userId, _id: config._id },
+        { $set: { modelCapabilities: mergedCaps } },
+        { timestamps: false }
+      );
+      config.modelCapabilities = mergedCaps;
+    }
+    return 0;
+  }
   const existing = new Set(Array.isArray(config.models) ? config.models : []);
   const room = Math.max(0, MAX_SAVED_MODELS - existing.size);
   const additions = discovered.filter(id => !existing.has(id)).slice(0, room);
-  if (additions.length === 0) return 0;
-  await ProviderConfig.updateOne(
-    { userId, _id: config._id },
-    { $addToSet: { models: { $each: additions } } },
-    { timestamps: false }
-  );
+  const update = {};
+  if (additions.length > 0) update.$addToSet = { models: { $each: additions } };
+  if (mergedCaps) update.$set = { modelCapabilities: mergedCaps };
+  if (Object.keys(update).length > 0) {
+    await ProviderConfig.updateOne({ userId, _id: config._id }, update, { timestamps: false });
+  }
   config.models = [...existing, ...additions];
+  if (mergedCaps) config.modelCapabilities = mergedCaps;
   return additions.length;
 }
 
@@ -537,6 +586,14 @@ router.delete("/providers/:identifier", async (req, res, next) => {
     const stored = await resolveStoredConfig(req.userId, identifier);
     if (!stored) return res.status(404).json({ message: "That configuration is not saved." });
     const deleted = await ProviderConfig.findOneAndDelete({ _id: stored._id });
+    // The deleted configuration's models leave the Combo selection with it;
+    // entries for every other configuration stay exactly as they are.
+    if (deleted.configId) {
+      await ComboConfig.updateOne(
+        { userId: req.userId },
+        { $pull: { selected: { configId: deleted.configId } } }
+      );
+    }
     if (deleted.active) {
       const fallback = await ProviderConfig.findOne({ userId: req.userId }).sort({ updatedAt: -1 });
       if (fallback) await activateProvider(req.userId, fallback.configId);
@@ -739,10 +796,12 @@ router.put("/provider", async (req, res, next) => {
     const providerType = normalizeProviderType(input.providerType || existing?.providerType || "openai_compatible");
     const qoder = qoderSettingsForInput(input, existing, providerType, normalizedBaseUrl);
     if (qoder.error) return res.status(400).json({ message: qoder.error });
+    const cloudflare = cloudflareBaseForInput(input, existing, providerType, normalizedBaseUrl);
+    if (cloudflare.error) return res.status(400).json({ message: cloudflare.error });
     const update = {
       provider: input.provider.trim(),
       providerType,
-      baseUrl: normalizedBaseUrl,
+      baseUrl: cloudflare.baseUrl,
       authMode: qoder.authMode,
       openapiBaseUrl: qoder.openapiBaseUrl,
       model: typeof input.model === "string" ? input.model.trim() : existing?.model || ""

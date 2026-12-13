@@ -176,6 +176,27 @@ test("close_app promises to close any visible app, not only ones VupsRouter laun
   assert.match(DESKTOP_TOOL_PROMPT, /apps VupsRouter did not launch can be closed too/);
 });
 
+test("every advertised tool is registered and executable (native or server)", async () => {
+  const { DESKTOP_TOOLS, DESKTOP_TOOL_NAMES, SERVER_TOOL_NAMES, isOfferedToolName, normalizeDesktopToolCalls } =
+    await import("./desktopTools.js");
+  const advertised = DESKTOP_TOOLS.map(tool => tool?.function?.name);
+  assert.deepEqual(
+    [...advertised].sort(),
+    [...new Set([...DESKTOP_TOOL_NAMES, ...SERVER_TOOL_NAMES])].sort(),
+    "advertised definitions are exactly the native registry plus the server tools"
+  );
+  for (const name of advertised) {
+    assert.ok(isOfferedToolName(name), `${name} must be dispatchable`);
+  }
+  // A server-tool call survives normalization (it must not be dropped),
+  // while a genuinely unknown name is rejected safely.
+  const normalized = normalizeDesktopToolCalls([
+    { id: "c1", type: "function", function: { name: "search_images", arguments: "{\"query\":\"Lamborghini\"}" } },
+    { id: "c2", type: "function", function: { name: "no_such_tool", arguments: "{}" } }
+  ]);
+  assert.deepEqual(normalized.map(call => call.function.name), ["search_images"]);
+});
+
 test("the desktop route offers every native local tool and returns the model's calls", async () => {
   const cookie = await newUser();
   fakeProvider.state.set({
@@ -187,7 +208,9 @@ test("the desktop route offers every native local tool and returns the model's c
     cookie,
     body: {
       runId: runId("list"),
-      messages: [{ role: "user", content: "What is in my Downloads folder?" }]
+      // An action request offers the full registry; an inspect-only question
+      // intentionally offers only observation/read tools (see intentGate).
+      messages: [{ role: "user", content: "Create a folder in my Downloads folder and tell me what is in it" }]
     }
   });
 
@@ -198,8 +221,9 @@ test("the desktop route offers every native local tool and returns the model's c
   assert.equal(body.tool_choice, "auto");
   const { DESKTOP_TOOL_NAMES } = await import("./desktopTools.js");
   const offered = body.tools.map(tool => tool.function.name);
-  assert.deepEqual(offered, [...DESKTOP_TOOL_NAMES]);
-  assert.equal(offered.length, 31);
+  // Every native tool is offered, plus the server-executed clarification and
+  // search/generation tools (deliberately outside the native registry).
+  assert.deepEqual(offered, [...DESKTOP_TOOL_NAMES, "ask_user", "web_search", "search_images", "generate_image"]);
   for (const name of [
     "search_file_contents",
     "create_directory",

@@ -107,6 +107,12 @@ const toolOperationSchema = new mongoose.Schema({
   },
   attempts: { type: Number, default: 0 },
   code: { type: String, default: "", maxlength: 60 },
+  // The exact serialized arguments a pending desktop operation must execute,
+  // and the bounded result it reported. Arguments are detail-only while the
+  // operation is pending; projections never expose either field afterwards.
+  arguments: { type: String, default: "", maxlength: 20000 },
+  result: { type: String, default: "", maxlength: 20000 },
+  resultOk: { type: Boolean, default: false },
   startedAt: { type: Date, default: null },
   completedAt: { type: Date, default: null }
 }, { _id: false });
@@ -221,6 +227,7 @@ const requestSchema = new mongoose.Schema({
   // hand-off rather than live in the tab that sent it.
   combo: { type: Boolean, default: false },
   pluginTools: { type: Boolean, default: false },
+  desktopTools: { type: Boolean, default: false },
   // True when this submission reused a prompt row the chat already had: the
   // user asked to try the same turn again. The retry's own rows then join the
   // transcript after what the earlier attempt left, so a reload reads

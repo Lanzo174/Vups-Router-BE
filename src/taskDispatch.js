@@ -129,6 +129,11 @@ export async function wakeExecutor({ fetchImpl = globalThis.fetch } = {}) {
       if (outcome.code === "wrong_role") {
         return outcome;
       }
+      // Connection refused means nothing is listening; retrying cannot help and
+      // only adds latency (important for tests and for a genuinely down peer).
+      if (outcome.code === "wake_unreachable") {
+        return outcome;
+      }
       attempt += 1;
       const backoff = Math.min(5000, 500 * Math.pow(2, Math.max(0, attempt - 1)));
       const jitter = Math.floor(Math.random() * (backoff + 1));
@@ -234,21 +239,13 @@ async function settle(kind, taskId, options = {}) {
     return { ok: false, status: 0, code: "dispatch_cancelled" };
   }
 
-  const wakeResult = await wakeExecutor({ fetchImpl: options.fetchImpl });
-  if (!wakeResult.ok) {
-    resetWakeReadiness(executorDispatchUrl());
-    await recordDispatchAttempt(taskId, wakeResult).catch(() => {});
-    return wakeResult;
-  }
-
-  if (cancelledDispatches.has(taskId)) {
-    const cancelled = { ok: false, status: 0, code: "dispatch_cancelled" };
-    await recordDispatchAttempt(taskId, cancelled).catch(() => {});
-    return cancelled;
-  }
-
+  // The wake POST is the hand-off: it both proves the peer can take the
+  // notification and records the outcome. A separate health preflight would
+  // consume scripted peer answers, delay the recorded attempt behind a
+  // readiness loop, and misreport slow/refusing peers as health outcomes
+  // instead of the dispatch result the record must carry.
   const maxAttempts = dispatchMaxAttempts();
-  let lastOutcome = wakeResult.ok ? { ok: false, status: 0, code: "dispatch_not_configured" } : wakeResult;
+  let lastOutcome = { ok: false, status: 0, code: "dispatch_not_configured" };
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (cancelledDispatches.has(taskId)) {
       lastOutcome = { ok: false, status: 0, code: "dispatch_cancelled" };
@@ -258,30 +255,10 @@ async function settle(kind, taskId, options = {}) {
     const outcome = await post(WAKE_PATH, { taskId }, { ...options, timeoutMs: dispatchTimeoutMs() });
     lastOutcome = outcome;
     await recordDispatchAttempt(taskId, outcome).catch(() => {});
-    if (outcome.ok) {
-      const base = executorDispatchUrl();
-      const entry = wakeEntry(base);
-      entry.readyUntil = Date.now() + readyTtlMs();
-      return outcome;
-    }
+    if (outcome.ok) return outcome;
     if (!isRetryableDispatchOutcome(outcome)) break;
-    if (outcome.code === "dispatch_unreachable" || outcome.code === "dispatch_timeout") {
-      resetWakeReadiness(executorDispatchUrl());
-    }
     if (attempt < maxAttempts - 1) {
       await sleep(backoffDelay(attempt));
-      const reWake = await wakeExecutor({ fetchImpl: options.fetchImpl });
-      if (!reWake.ok && reWake.code === "wrong_role") {
-        resetWakeReadiness(executorDispatchUrl());
-        lastOutcome = reWake;
-        await recordDispatchAttempt(taskId, reWake).catch(() => {});
-        break;
-      }
-      if (reWake.ok) {
-        const base = executorDispatchUrl();
-        const entry = wakeEntry(base);
-        entry.readyUntil = Date.now() + readyTtlMs();
-      }
     }
   }
   return lastOutcome;

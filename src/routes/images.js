@@ -1,7 +1,13 @@
 import { Router } from "express";
 import { imageGenerationRateLimiter, requireAuth } from "../middleware.js";
 import { UsageError, acquireSlot, consumeDailyQuota, releaseSlot } from "../usage.js";
-import { ImageGenerationError, assertImageGenerationConfigured, generateImage, validateImagePrompt } from "../imageGeneration.js";
+import {
+  ImageGenerationError,
+  assertImageGenerationConfigured,
+  generateConfiguredImage,
+  validateImagePrompt
+} from "../imageGeneration.js";
+import { generateImageWithFallback } from "../agent/modelRegistry.js";
 
 const router = Router();
 
@@ -18,11 +24,10 @@ router.post("/generate", requireAuth, imageGenerationRateLimiter, async (req, re
     return res.status(400).json({ message: promptCheck.error, code: "image_prompt_invalid" });
   }
 
-  try {
-    assertImageGenerationConfigured();
-  } catch (error) {
-    return res.status(error.status || 503).json({ message: error.message, code: error.code || "image_generation_not_configured" });
-  }
+  // Generation goes through the Combo Core Brain registry: every genuinely
+  // image-capable configured model is a candidate, ranked with per-config
+  // quota buckets and sequential fallback. The server-environment Cloudflare
+  // setup is only the last-resort fallback when nothing is configured.
 
   if (!acquireSlot(req.userId)) {
     return res.status(429).json({
@@ -44,17 +49,23 @@ router.post("/generate", requireAuth, imageGenerationRateLimiter, async (req, re
   });
 
   try {
-    await consumeDailyQuota(req.userId);
-  } catch (error) {
-    release();
-    if (error instanceof UsageError) {
-      return res.status(429).json({ message: error.message, code: error.code });
+    let result;
+    try {
+      result = await generateImageWithFallback(promptCheck.prompt, { userId: req.userId, signal: halted.signal });
+    } catch (error) {
+      if (error?.code !== "image_generation_not_configured") throw error;
+      assertImageGenerationConfigured();
+      try {
+        await consumeDailyQuota(req.userId);
+      } catch (quotaError) {
+        if (quotaError instanceof UsageError) {
+          release();
+          return res.status(429).json({ message: quotaError.message, code: quotaError.code });
+        }
+        throw quotaError;
+      }
+      result = await generateConfiguredImage(promptCheck.prompt, halted.signal, null);
     }
-    throw error;
-  }
-
-  try {
-    const result = await generateImage(promptCheck.prompt, halted.signal);
     // The caller stopped waiting; a late image must not be written to a closed
     // response, and the turn that asked for it is already cancelled.
     if (halted.signal.aborted) return;

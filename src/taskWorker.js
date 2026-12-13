@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import mongoose from "mongoose";
 import connectToDatabase from "./db.js";
-import Conversation from "./conversation.js";
+import Conversation, { MAX_MESSAGE_IMAGE_CHARS } from "./conversation.js";
 import Task from "./task.js";
-import { ProviderError, chatCompletion, toolTransportFor, withProviderRetry } from "./providerClient.js";
+import { ProviderError, chatCompletion, isInternalFailureMarker, toolTransportFor, withProviderRetry } from "./providerClient.js";
 import { UsageError, consumeDailyQuota, maxConcurrency } from "./usage.js";
 import {
   chatSystemPrompt,
@@ -13,12 +14,22 @@ import {
   vupsRetryOptions
 } from "./routes/chat.js";
 import { COMBO_MODEL_ID, comboConfigForUser } from "./comboConfig.js";
-import { ComboError, runComboChat } from "./comboOrchestrator.js";
-import { runPluginToolLoop } from "./plugins/toolChat.js";
+import { ComboError, createComboSession, runComboChat } from "./comboOrchestrator.js";
+import { DESKTOP_TOOL_PROMPT, DESKTOP_TOOLS, isDesktopToolName } from "./desktopTools.js";
+import { CoreBrainError, runCoreBrain } from "./agent/coreBrain.js";
+import { classifyIntentForTurn, isGreetingOnlyRequest, toolsEligibleForIntent } from "./agent/intentGate.js";
+import { classifyAmbiguousRequest } from "./agent/ambiguity.js";
+import { classifyImageRequest } from "./agent/searchIntent.js";
+import { searchImages, searchWeb } from "./searchProviders.js";
+import { generateConfiguredImage } from "./imageGeneration.js";
+import { generateImageWithFallback } from "./agent/modelRegistry.js";
+import { providerSupportsPluginTools, runPluginToolLoop } from "./plugins/toolChat.js";
+import { executeToolByName, toolDefinitionsForUser } from "./plugins/service.js";
 import { taskImagesFor } from "./taskImage.js";
 import { streamTaskAnswer } from "./taskStream.js";
 import {
   answerEvent,
+  describeToolCall,
   progressText,
   providerAttemptEvent,
   providerBackoffEvent,
@@ -31,9 +42,12 @@ import {
   cancelRequested,
   claimNextTask,
   heartbeatTask,
+  loadTask,
   markPlanStep,
   recordModelRequest,
   recordTaskOutput,
+  recordToolOperation,
+  recordToolResult,
   reconcileInterruptedTasks,
   releaseLease,
   saveTask,
@@ -440,6 +454,9 @@ export async function executeTask(claimed, controllerOverride) {
       .catch(() => {});
   }, Math.max(1000, Math.floor(taskLeaseMs() / 3)));
   const assistantMessageId = task.request?.assistantMessageId || undefined;
+  // Images produced by server-executed search/generation tools during this
+  // run, persisted with the assistant message at save time.
+  const collectedTurnImages = [];
 
   try {
     if (isTerminal(task.state)) return task;
@@ -462,6 +479,14 @@ export async function executeTask(claimed, controllerOverride) {
       // A recovered run comes back through the front door: it re-reads the
       // conversation and re-resolves the model selection, but keeps the plan and
       // the steps it already recorded, so nothing already done is done twice.
+      // A search step is the exception: it is read-only, and its images only
+      // exist in the crashed run's memory, so a resumed run searches again
+      // and re-delivers instead of treating the lost step as delivered.
+      // Generation is never re-spent on a resume.
+      if (task.request?.imageStepDone === true && task.request?.imageStepKind === "search") {
+        task.request = { ...task.request, imageStepDone: false, imageStepKind: undefined };
+        await saveTask(task).catch(() => {});
+      }
       await transition(task, "planning", {
         stage: "preparing",
         events: [{
@@ -490,6 +515,26 @@ export async function executeTask(claimed, controllerOverride) {
     }
     turn.messages = storedMessages(conversation, task);
     turn.replyToMessageId = turn.messages.at(-1)?.messageId || task.request?.userMessageId;
+
+    // Deterministic ambiguity gate: a request that can mean materially
+    // different work parks on one question before any model call, quota
+    // spend or tool execution. An already-answered clarification on this
+    // task means the gate ran and the user replied, so it never re-asks.
+    if (!(task.clarifications || []).some(row => row.status === "answered")) {
+      const ambiguous = classifyAmbiguousRequest(task.description, {
+        history: turn.messages,
+        hasWorkspace: Boolean(task.request?.workspacePath)
+      });
+      if (ambiguous) {
+        await parkForClarification(task, {
+          question: ambiguous.question,
+          options: ambiguous.options,
+          blockedSteps: []
+        });
+        return task;
+      }
+    }
+
     const images = await taskImagesFor(task.taskId);
 
     // Combo makes its own selection, so there is no single provider to resolve —
@@ -512,19 +557,102 @@ export async function executeTask(claimed, controllerOverride) {
       }
     }
 
+    const desktopToolsRequested = task.request?.desktopTools === true;
+    const pluginToolsRequested = task.request?.pluginTools === true;
+    let pluginToolDefinitions = [];
+    if (pluginToolsRequested && (combo || providerSupportsPluginTools(provider, model))) {
+      pluginToolDefinitions = await toolDefinitionsForUser(task.userId).catch(() => []);
+    }
+    const coreTools = [
+      ...(desktopToolsRequested ? DESKTOP_TOOLS : []),
+      ...pluginToolDefinitions
+    ];
+    const coreToolsEnabled = coreTools.length > 0;
+    // Tool availability does not imply eligibility: a greeting or knowledge
+    // question is answered in chat with no tools offered, and an inspect-only
+    // intent keeps execution tools out of the registry entirely.
+    const requestIntent = classifyIntentForTurn(task.description, turn.messages);
+    // A greeting-only turn gets only the greeting upstream. The stored
+    // transcript keeps the full history; the payload must not invite the
+    // model to continue an earlier task (an essay, a file operation) when
+    // the user only said hello.
+    if (isGreetingOnlyRequest(task.description) && turn.messages.at(-1)?.role === "user") {
+      turn.messages = [turn.messages.at(-1)];
+    }
+    const effectiveTools = coreTools.filter(tool =>
+      toolsEligibleForIntent(requestIntent, tool?.function?.name || tool?.name || ""));
+
     // Whether this model can be handed `ask_user` at all is a property of the
     // transport, not of the model's confidence: a provider without native tool
     // calling gets exactly the request it got before this feature existed.
-    const askCanClarify = !combo && supportsClarificationTool(toolTransportFor(provider, model));
+    const askCanClarify = !combo && !coreToolsEnabled && supportsClarificationTool(toolTransportFor(provider, model));
     turn.upstream = upstreamFor(
       task,
       withAttachedImages(turn.messages, images, task.request?.userMessageId || ""),
       { clarify: askCanClarify }
     );
+    if (coreToolsEnabled && desktopToolsRequested && turn.upstream[0]?.role === "system") {
+      turn.upstream[0] = {
+        ...turn.upstream[0],
+        content: `${turn.upstream[0].content}${DESKTOP_TOOL_PROMPT}`
+      };
+    }
+    if ((requestIntent === "none" || requestIntent === "inspect") && turn.upstream[0]?.role === "system") {
+      // Conversational turns answer only what the user said. Prior turns may
+      // contain tool narratives; they are history, not current work, and a
+      // weak model must not be invited to diagnose the setup from them.
+      turn.upstream[0] = {
+        ...turn.upstream[0],
+        content: `${turn.upstream[0].content}\n\nThis turn is conversational: answer only the user's current message. Do not mention tools, files, providers, or prior operations unless the user asks about them, and never claim an operation happened in this turn.`
+      };
+    }
 
-    if (task.request?.quotaConsumed !== true) {
+    // Deterministic image step: an explicit generate/search-images request
+    // runs the server tool once here and enters the transcript as a tool
+    // result, so every transport (including Combo's text protocol) produces
+    // the same attachments instead of depending on the model choosing to
+    // call the tool. The done-flag is persisted first, so a resume after a
+    // crash never spends a second generation.
+    if (task.request?.imageStepDone !== true) {
+      const imageIntent = classifyImageRequest(task.description);
+      if (imageIntent) {
+        task.request = { ...(task.request || {}), imageStepDone: true, imageStepKind: imageIntent.kind };
+        await saveTask(task).catch(() => {});
+        const toolName = imageIntent.kind === "generate" ? "generate_image" : "search_images";
+        const args = imageIntent.kind === "generate"
+          ? { prompt: imageIntent.prompt }
+          : { query: imageIntent.query, limit: imageIntent.limit || 4, requestedQuantity: imageIntent.requestedQuantity ?? undefined };
+        const callId = `task_${toolName}_1`;
+        const outcome = await executeServerCoreTool({
+          id: callId,
+          name: toolName,
+          arguments: JSON.stringify(args)
+        });
+        turn.upstream.push({
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: callId, type: "function", function: { name: toolName, arguments: JSON.stringify(args) } }]
+        });
+        turn.upstream.push({
+          role: "tool",
+          tool_call_id: callId,
+          content: JSON.stringify(outcome.ok
+            ? { ok: true, verified: true, result: outcome.result }
+            : { ok: false, verified: false, code: outcome.error?.code || "tool_failed", error: outcome.error?.message || "The request failed." })
+        });
+      }
+    }
+
+    // Combo turns consume quota per candidate attempt inside the
+    // orchestrator (per provider-config bucket), so one exhausted provider
+    // fails over instead of blocking the whole request. Single-model turns
+    // consume their resolved provider's bucket here.
+    if (!combo && task.request?.quotaConsumed !== true) {
       try {
-        await consumeDailyQuota(task.userId);
+        await consumeDailyQuota(
+          task.userId,
+          provider?.configId || provider?.providerId || (task.request?.vups ? "vups" : "account")
+        );
         task.request = { ...(task.request || {}), quotaConsumed: true };
         await saveTask(task);
       } catch (error) {
@@ -556,6 +684,7 @@ export async function executeTask(claimed, controllerOverride) {
     const host = combo ? "" : hostOf(provider.baseUrl);
     const askedModel = combo ? "combo" : model;
     let attempts = 1;
+    let modelAttemptOffset = 0;
     // The text so far survives a failed run: an answer the user watched arrive is
     // not undone because the provider dropped the connection at the end of it.
     let partialText = "";
@@ -575,9 +704,13 @@ export async function executeTask(claimed, controllerOverride) {
       if (!row) return;
       progressChain = progressChain.then(() => safeAppend(task, [row])).catch(() => {});
     };
-    const askModel = () => withProviderRetry(
+    const comboSession = combo && coreToolsEnabled
+      ? createComboSession({ userId: task.userId, config: combo, signal: controller.signal, onEvent: comboProgress })
+      : null;
+    const askModel = async ({ messages: overrideMessages = null, tools: overrideTools = null } = {}) => {
+      const value = await withProviderRetry(
       async attempt => {
-        attempts = attempt + 1;
+        attempts = modelAttemptOffset + attempt + 1;
         if (attempt > 0) {
           // The wait is over and a real request is about to go out, so the task
           // is running again rather than retrying. The state machine — not a
@@ -601,10 +734,13 @@ export async function executeTask(claimed, controllerOverride) {
           startedAt: new Date()
         });
         if (combo) {
+          if (comboSession) {
+            return comboSession.ask({ messages: overrideMessages || turn.upstream, tools: overrideTools });
+          }
           const run = await runComboChat({
             userId: task.userId,
             config: combo,
-            messages: turn.upstream,
+            messages: overrideMessages || turn.upstream,
             signal: controller.signal,
             onEvent: comboProgress
           });
@@ -620,7 +756,7 @@ export async function executeTask(claimed, controllerOverride) {
           apiKey: provider.apiKey,
           providerType: provider.providerType,
           model,
-          messages: turn.upstream,
+          messages: overrideMessages || turn.upstream,
           temperature: task.request?.temperature ?? undefined,
           maxTokens: provider.maxTokens,
           reasoning: provider.reasoning,
@@ -631,14 +767,14 @@ export async function executeTask(claimed, controllerOverride) {
           // "auto", so a model that has nothing to ask answers exactly as it
           // did before. `toolChoice: "required"` would be the fake-clarification
           // shortcut, and it is not honest work.
-          ...(askCanClarify ? { tools: TASK_CLARIFY_TOOLS } : {})
+          ...(overrideTools ? { tools: overrideTools } : askCanClarify ? { tools: TASK_CLARIFY_TOOLS } : {})
         };
-        if (task.request?.pluginTools === true) {
+        if (!coreToolsEnabled && task.request?.pluginTools === true) {
           const loop = await runPluginToolLoop({
             userId: task.userId,
             provider,
             model,
-            messages: turn.upstream,
+            messages: overrideMessages || turn.upstream,
             temperature: task.request?.temperature ?? undefined,
             maxTokens: provider.maxTokens,
             reasoning: provider.reasoning,
@@ -668,12 +804,13 @@ export async function executeTask(claimed, controllerOverride) {
           const code = progressText(event.error?.code, 60);
           const category = event.error?.category || "";
           const delayMs = Math.max(0, Math.floor(event.delay || 0));
+          const retryAttempt = modelAttemptOffset + event.attempt;
           const prior = (task.modelRequests || []).find(
-            entry => entry.requestId === requestId && entry.attempt === event.attempt
+            entry => entry.requestId === requestId && entry.attempt === retryAttempt
           );
           await recordModelRequest(task, {
             requestId,
-            attempt: event.attempt,
+            attempt: retryAttempt,
             model: askedModel,
             provider: providerLabel,
             host,
@@ -683,7 +820,7 @@ export async function executeTask(claimed, controllerOverride) {
             endedAt: new Date()
           });
           task.retry = {
-            attempts: event.attempt,
+            attempts: retryAttempt,
             maxAttempts: policy.maxRetries + 1,
             nextAttemptAt: new Date(Date.now() + delayMs),
             lastCode: code,
@@ -699,7 +836,7 @@ export async function executeTask(claimed, controllerOverride) {
             stage: "provider_backoff",
             events: [providerBackoffEvent({
               step: task.steps,
-              attempt: event.attempt,
+              attempt: retryAttempt,
               maxAttempts: policy.maxRetries + 1,
               delayMs,
               category,
@@ -708,16 +845,467 @@ export async function executeTask(claimed, controllerOverride) {
           });
         }
       }
-    );
+      );
+      modelAttemptOffset = attempts;
+      return value;
+    };
+
+    const abortedError = () => {
+      const error = new Error("Request cancelled.");
+      error.name = "AbortError";
+      error.code = "cancelled";
+      return error;
+    };
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const operationPath = serialized => {
+      try {
+        const args = JSON.parse(serialized || "{}");
+        for (const key of ["path", "source", "directory", "destination", "root", "query", "command", "url"]) {
+          if (typeof args?.[key] === "string" && args[key].trim()) return args[key].trim().slice(0, 200);
+        }
+      } catch {
+        return "";
+      }
+      return "";
+    };
+    const outcomeOf = operation => ({
+      ok: operation?.resultOk === true,
+      code: operation?.code || "",
+      content: operation?.result || ""
+    });
+    async function waitForToolOperation(operation) {
+      const deadline = Date.now() + 5 * 60 * 1000;
+      while (true) {
+        if (lostLease || controller.signal.aborted) throw abortedError();
+        if (Date.now() > deadline) {
+          const fresh = await loadTask({ taskId: task.taskId });
+          if (!fresh) throw abortedError();
+          const current = (fresh.toolOperations || []).find(row => row.operationId === operation.operationId);
+          if (!current || !["pending", "running"].includes(current.status)) {
+            task.toolOperations = fresh.toolOperations || [];
+            task.state = fresh.state;
+            return outcomeOf(current);
+          }
+          await recordToolOperation(fresh, {
+            ...current,
+            status: "unknown",
+            code: "tool_timeout",
+            result: "The desktop client did not report a result.",
+            resultOk: false,
+            attempts: (current.attempts || 0) + 1,
+            completedAt: new Date()
+          });
+          task.toolOperations = fresh.toolOperations || [];
+          task.state = fresh.state;
+          return { ok: false, code: "tool_timeout", content: "The desktop client did not report a result." };
+        }
+        await sleep(250);
+        const fresh = await loadTask({ taskId: task.taskId });
+        if (!fresh) throw abortedError();
+        if (fresh.state === "cancelled" || fresh.cancelRequestedAt) {
+          controller.abort();
+          throw abortedError();
+        }
+        if (fresh.lease?.owner && fresh.lease.owner !== workerLabel) {
+          lostLease = true;
+          controller.abort();
+          throw abortedError();
+        }
+        const current = (fresh.toolOperations || []).find(row => row.operationId === operation.operationId);
+        if (!current) throw abortedError();
+        if (!["pending", "running"].includes(current.status)) {
+          task.toolOperations = fresh.toolOperations || [];
+          task.state = fresh.state;
+          return outcomeOf(current);
+        }
+      }
+    }
+    async function transitionToExecutingTool(operation) {
+      task.activeOperation = {
+        kind: "tool",
+        operationId: operation.operationId,
+        tool: operation.tool || "",
+        callId: operation.callId || "",
+        stage: "tool_execution",
+        startedAt: operation.startedAt || new Date(),
+        expiresAt: null
+      };
+      if (task.state === "executing_tool") {
+        await setStage(task, "tool_execution", task.activeOperation);
+        return;
+      }
+      await transition(task, "executing_tool", {
+        stage: "tool_execution",
+        events: [{
+          phase: "tool",
+          status: "running",
+          tool: operation.tool || "",
+          path: operation.path || "",
+          callId: operation.callId || "",
+          message: progressText(operation.path ? `${operation.tool} ${operation.path}` : operation.tool || "Running a tool")
+        }]
+      });
+    }
+    async function transitionToRunningAfterTool() {
+      if (task.state !== "executing_tool") return;
+      task.activeOperation = {
+        kind: "provider",
+        operationId: `provider:${task.taskId}:${task.steps}`,
+        stage: "model_request",
+        startedAt: new Date(),
+        expiresAt: null
+      };
+      await transition(task, "running", { stage: "model_request" });
+    }
+    async function resumePendingToolOperations() {
+      const pending = (task.toolOperations || []).filter(row => ["pending", "running"].includes(row.status));
+      for (const operation of pending) {
+        if (isDesktopToolName(operation.tool)) {
+          await transitionToExecutingTool(operation);
+          await waitForToolOperation(operation);
+          await transitionToRunningAfterTool();
+        } else {
+          const fresh = await loadTask({ taskId: task.taskId });
+          if (!fresh) throw abortedError();
+          await recordToolOperation(fresh, {
+            ...operation,
+            status: "unknown",
+            code: "tool_interrupted",
+            result: "The worker stopped before this tool result was recorded.",
+            resultOk: false,
+            attempts: (operation.attempts || 0) + 1,
+            completedAt: new Date()
+          });
+          task.toolOperations = fresh.toolOperations || [];
+        }
+      }
+    }
+    function replayCompletedToolMessages() {
+      const rows = [];
+      for (const operation of task.toolOperations || []) {
+        if (["pending", "running"].includes(operation.status)) continue;
+        const payload = {
+          ok: operation.resultOk === true,
+          verified: operation.resultOk === true,
+          ...(operation.code ? { code: operation.code } : {}),
+          content: operation.result || ""
+        };
+        rows.push({
+          role: "assistant",
+          content: "",
+          tool_calls: [{
+            id: operation.callId || operation.operationId,
+            type: "function",
+            function: {
+              name: operation.tool || "",
+              arguments: operation.arguments && operation.arguments.length <= 20000 ? operation.arguments : "{}"
+            }
+          }]
+        });
+        rows.push({
+          role: "tool",
+          tool_call_id: operation.callId || operation.operationId,
+          content: JSON.stringify(payload)
+        });
+      }
+      return rows;
+    }
+    async function executeDesktopCoreTool(call) {
+      const operationId = `tool_${crypto.randomUUID().replaceAll("-", "")}`;
+      const operation = await recordToolOperation(task, {
+        operationId,
+        callId: call.id,
+        tool: call.name,
+        path: operationPath(call.arguments),
+        status: "pending",
+        arguments: call.arguments
+      });
+      await transitionToExecutingTool(operation);
+      const outcome = await waitForToolOperation(operation);
+      await transitionToRunningAfterTool();
+      return outcome.ok
+        ? { ok: true, content: outcome.content || "" }
+        : {
+          ok: false,
+          code: outcome.code || "tool_failed",
+          error: outcome.code || "tool_failed",
+          content: outcome.content || ""
+        };
+    }
+    async function executePluginCoreTool(call) {
+      const operationId = `tool_${crypto.randomUUID().replaceAll("-", "")}`;
+      await recordToolOperation(task, {
+        operationId,
+        callId: call.id,
+        tool: call.name,
+        path: operationPath(call.arguments),
+        status: "pending",
+        arguments: call.arguments
+      });
+      let args = {};
+      try {
+        args = JSON.parse(call.arguments || "{}");
+      } catch {
+        const payload = { ok: false, code: "invalid_arguments", error: "The tool arguments were not valid JSON." };
+        await recordToolResult(task, operationId, { result: JSON.stringify(payload), ok: false, code: payload.code }).catch(() => false);
+        return payload;
+      }
+      try {
+        const value = await executeToolByName(task.userId, call.name, args, {
+          confirm: false,
+          source: "ai",
+          requestId,
+          signal: controller.signal
+        });
+        const payload = { ok: true, result: value };
+        await recordToolResult(task, operationId, { result: JSON.stringify(payload), ok: true }).catch(() => false);
+        return payload;
+      } catch (error) {
+        if (lostLease || controller.signal.aborted) throw abortedError();
+        const code = typeof error?.code === "string" && error.code ? error.code.slice(0, 60) : "tool_failed";
+        const payload = { ok: false, code, error: progressText(error?.message || "The plugin tool failed.", 500) };
+        await recordToolResult(task, operationId, { result: JSON.stringify(payload), ok: false, code }).catch(() => false);
+        return payload;
+      }
+    }
+    // (collectedTurnImages is declared at the top of the run so the
+    // deterministic image step below can fill it before the model loop.)
+
+    async function executeServerCoreTool(call) {
+      let args = {};
+      try {
+        args = JSON.parse(call.arguments || "{}");
+      } catch {
+        return { ok: false, error: { code: "invalid_arguments", message: "The tool arguments were not valid JSON." } };
+      }
+      try {
+        if (call.name === "web_search") {
+          const query = String(args.query || "").trim();
+          if (!query) return { ok: false, error: { code: "invalid_arguments", message: "web_search needs a query." } };
+          const { results, failures } = await searchWeb(query, { limit: args.limit, providers: args.providers });
+          return { ok: true, result: { query, results, failures } };
+        }
+        if (call.name === "search_images") {
+          const query = String(args.query || "").trim();
+          if (!query) return { ok: false, error: { code: "invalid_arguments", message: "search_images needs a query." } };
+          const searchOutcome = await searchImages(query, { limit: args.limit, providers: args.providers });
+          const { results, failures } = searchOutcome;
+          for (const result of results) {
+            if (result.retrievalStatus === "attached" && result.dataUrl && collectedTurnImages.length < 20) {
+              collectedTurnImages.push({
+                dataUrl: result.dataUrl,
+                mimeType: result.mimeType || "image/jpeg",
+                name: String(result.title || "image").slice(0, 80),
+                width: 0,
+                height: 0,
+                path: "",
+                sha256: result.sha256 || "",
+                imageUrl: result.imageUrl || "",
+                pageUrl: result.pageUrl || "",
+                provider: result.provider || ""
+              });
+            }
+          }
+          return {
+            ok: true,
+            result: {
+              query,
+              images: results.map(({ dataUrl, ...rest }) => rest),
+              attachedCount: collectedTurnImages.length,
+              requestedCount: Number(args.requestedQuantity) > 0 ? Number(args.requestedQuantity) : searchOutcome.requestedCount,
+              limit: searchOutcome.limit,
+              delivery: {
+                searchCompleted: true,
+                resultsParsed: results.length,
+                imagesValidated: results.filter(result => result.retrievalStatus === "attached").length,
+                imagesAttached: collectedTurnImages.length,
+                imagesRendered: "app_renders_attached_images_on_this_message",
+                relevance: searchOutcome.relevance || null
+              },
+              failures
+            }
+          };
+        }
+        if (call.name === "generate_image") {
+          const prompt = String(args.prompt || "").trim();
+          if (!prompt) return { ok: false, error: { code: "invalid_arguments", message: "generate_image needs a prompt." } };
+          // Combo Core Brain image role: discover every genuinely
+          // image-capable configured model, then fall back sequentially
+          // across providers. Server env Cloudflare is the last resort.
+          let generated;
+          try {
+            generated = await generateImageWithFallback(prompt, { userId: task.userId, signal: controller.signal });
+          } catch (error) {
+            if (error?.code !== "image_generation_not_configured") throw error;
+            generated = await generateConfiguredImage(prompt, controller.signal, null);
+          }
+          const attached = typeof generated.image === "string" && generated.image.length <= MAX_MESSAGE_IMAGE_CHARS;
+          let sha256 = "";
+          if (attached) {
+            try {
+              sha256 = createHash("sha256")
+                .update(Buffer.from(String(generated.image).split(",")[1] || "", "base64"))
+                .digest("hex");
+            } catch {}
+            if (collectedTurnImages.length < 4) {
+              collectedTurnImages.push({
+                dataUrl: generated.image,
+                mimeType: generated.mimeType || "image/png",
+                name: "generated-image.png",
+                width: 0,
+                height: 0,
+                path: "",
+                sha256
+              });
+            }
+          }
+          return {
+            ok: true,
+            result: {
+              generated: true,
+              mimeType: generated.mimeType || "",
+              attached,
+              sha256,
+              delivery: {
+                generationCompleted: true,
+                imagesValidated: attached ? 1 : 0,
+                imagesAttached: attached ? collectedTurnImages.length : 0,
+                imagesRendered: "app_renders_attached_images_on_this_message"
+              }
+            }
+          };
+        }
+        return { ok: false, error: { code: "tool_not_available", message: `Unknown server tool ${call.name}.` } };
+      } catch (error) {
+        if (lostLease || controller.signal.aborted) throw error;
+        return {
+          ok: false,
+          error: {
+            code: String(error?.code || "tool_failed").slice(0, 60),
+            message: progressText(error?.message || "The search or generation request failed.", 300)
+          }
+        };
+      }
+    }
+
+    async function executeCoreTool(call) {
+      // Backstop behind the offered-tools filter: a call the intent gate does
+      // not bless is refused before any operation is recorded or executed.
+      if (!toolsEligibleForIntent(requestIntent, call.name)) {
+        return {
+          ok: false,
+          error: {
+            code: "not_requested",
+            message: `"${call.name}" was not run: this message does not ask for any action on this PC. Answer the request in chat instead.`
+          }
+        };
+      }
+      if (call.name === "ask_user") {
+        // The durable clarification path: park this same task on the
+        // question (waiting_for_user), release the lease by returning, and
+        // let the answer route re-queue it with completed work intact.
+        const asked = parseClarificationCall(
+          { toolCalls: [call], content: "" },
+          { planStepIds: (task.plan || []).map(step => step.id) }
+        );
+        if (!asked) {
+          return { ok: false, error: { code: "invalid_arguments", message: "ask_user needs exactly one question." } };
+        }
+        await parkForClarification(task, asked);
+        const parked = new Error("Task parked on a clarification question.");
+        parked.name = "AbortError";
+        parked.code = "clarification_parked";
+        throw parked;
+      }
+      if (call.name === "web_search" || call.name === "search_images" || call.name === "generate_image") {
+        return executeServerCoreTool(call);
+      }
+      if (isDesktopToolName(call.name)) return executeDesktopCoreTool(call);
+      return executePluginCoreTool(call);
+    }
+    async function askForCore({ messages, tools }) {
+      const answer = await askModel({ messages, tools });
+      await recordModelRequest(task, {
+        requestId,
+        attempt: attempts,
+        model: askedModel,
+        provider: providerLabel,
+        host,
+        status: "completed",
+        finishReason: answer.finishReason,
+        startedAt: new Date(),
+        endedAt: new Date()
+      }).catch(() => {});
+      if (comboSession && !answer.toolCalls?.length) comboSession.finish();
+      return answer;
+    }
 
     await markPlanStep(task, "model", "running");
     let result;
     try {
-      result = await askModel();
+      if (coreToolsEnabled) {
+        await resumePendingToolOperations();
+        const budgetSteps = Number(process.env.TASK_CORE_BRAIN_MAX_STEPS);
+        const budgetMs = Number(process.env.TASK_CORE_BRAIN_BUDGET_MS);
+        result = await runCoreBrain({
+          messages: [...turn.upstream, ...replayCompletedToolMessages()],
+          tools: effectiveTools,
+          ask: askForCore,
+          executeTool: executeCoreTool,
+          ...(Number.isFinite(budgetSteps) && budgetSteps > 0 ? { maxSteps: Math.floor(budgetSteps) } : {}),
+          ...(Number.isFinite(budgetMs) && budgetMs > 0 ? { maxElapsedMs: Math.floor(budgetMs) } : {}),
+          onEvent: event => {
+            if (event?.type !== "tool_started" && event?.type !== "tool_completed") return;
+            const described = describeToolCall({
+              id: event.callId,
+              function: { name: event.tool, arguments: event.arguments || "{}" }
+            });
+            const row = {
+              phase: "tool",
+              status: event.type === "tool_started"
+                ? "running"
+                : event.ok === true ? "completed" : "failed",
+              tool: described.tool || event.tool || "",
+              path: described.path || "",
+              callId: event.callId || "",
+              code: progressText(event.code || "", 60),
+              message: progressText(
+                event.type === "tool_started"
+                  ? `${described.tool || event.tool} ${described.path}`.trim()
+                  : event.ok === true
+                    ? `${described.tool || event.tool} completed${described.path ? ` ${described.path}` : ""}`
+                    : `${described.tool || event.tool} failed${event.code ? `: ${event.code}` : ""}`
+              )
+            };
+            progressChain = progressChain.then(() => safeAppend(task, [row])).catch(() => {});
+          }
+        });
+      } else {
+        result = await askModel();
+      }
     } catch (error) {
       if (controller.signal.aborted) return await handleAborted(task, turn, { lostLease });
       if (error instanceof TaskStoppedError) throw error;
+      if (error?.code === "clarification_parked") return task;
       await progressChain;
+      if (error instanceof CoreBrainError && error.code === "budget_checkpoint") {
+        // A safeguard, not a failure: every completed operation is already
+        // persisted, so the task parks at this checkpoint and a resume
+        // continues from the last verified state without repeating work.
+        task.activeOperation = { kind: "none" };
+        await transition(task, "paused", {
+          stage: "paused_checkpoint",
+          events: [{
+            phase: "task",
+            status: "completed",
+            key: "checkpoint",
+            message: progressText(
+              `Paused at a safe checkpoint after ${error.steps || 0} model rounds. Resume to continue — completed work will not repeat.`
+            )
+          }]
+        });
+        return task;
+      }
       if (error instanceof ComboError) {
         await recordModelRequest(task, {
           requestId,
@@ -771,6 +1359,45 @@ export async function executeTask(claimed, controllerOverride) {
       }, { turn, output: partialText });
     }
 
+    // Repetition guard for conversational turns: a weak model can parrot its
+    // own previous diagnosis back as the answer to "what?" or "why?". When the
+    // reply substantially repeats the previous assistant message, ask once
+    // more with a corrective note and prefer the fresh answer.
+    if (
+      (requestIntent === "none" || requestIntent === "inspect") &&
+      typeof result?.content === "string" &&
+      result.content.trim() &&
+      !(Array.isArray(result.toolCalls) && result.toolCalls.length > 0)
+    ) {
+      const previousAssistant = [...(turn.messages || [])].reverse()
+        .find(message => message?.role === "assistant")?.content || "";
+      const wordSet = text => new Set(
+        String(text || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(word => word.length > 2)
+      );
+      const currentWords = wordSet(result.content);
+      const previousWords = wordSet(previousAssistant);
+      const smallest = Math.min(currentWords.size, previousWords.size);
+      const overlap = smallest >= 4
+        ? [...currentWords].filter(word => previousWords.has(word)).length / smallest
+        : 0;
+      if (overlap >= 0.8) {
+        const retryAnswer = await askForCore({
+          messages: [
+            ...turn.upstream,
+            {
+              role: "system",
+              content: "Your previous reply repeated an earlier message instead of answering the latest user message. Answer only the latest user message, briefly and naturally. Do not mention tools, providers, files, or prior operations unless the user asks about them."
+            }
+          ],
+          tools: effectiveTools
+        });
+        if (typeof retryAnswer?.content === "string" && retryAnswer.content.trim()) {
+          result = { ...result, content: retryAnswer.content, finishReason: retryAnswer.finishReason ?? result.finishReason };
+        }
+      }
+    }
+
+    await progressChain;
     await recordModelRequest(task, {
       requestId,
       attempt: attempts,
@@ -811,12 +1438,33 @@ export async function executeTask(claimed, controllerOverride) {
       }
     }
 
-    const content = String(result.content || "").trim();
+    let content = String(result.content || "").trim();
+    // When this turn's deterministic image step actually generated and
+    // attached an image, the final text must say so. A text model that
+    // claims it cannot generate images while the real generated attachment
+    // is on the same message contradicts the verified result.
+    if (
+      task.request?.imageStepKind === "generate" &&
+      collectedTurnImages.length > 0 &&
+      /(?:cannot|can't|can not|unable to|do not have the capability)[^.]*\b(?:generate|create|display)\b[^.]*\bimages?\b/i.test(content)
+    ) {
+      content = "Generated — the image is attached to this message.";
+    }
     if (!content) {
       await markPlanStep(task, "save", "failed", "empty_response");
       return await failTask(task, {
         code: "empty_response",
         message: "The model returned no answer for this task.",
+        retryable: false
+      }, { turn });
+    }
+    if (isInternalFailureMarker(content)) {
+      // An internal test/failure marker is never a user-facing answer. The
+      // provider that produced it did not answer this turn at all.
+      await markPlanStep(task, "save", "failed", "empty_response");
+      return await failTask(task, {
+        code: "empty_response",
+        message: "The model returned an internal failure marker instead of an answer for this task.",
         retryable: false
       }, { turn });
     }
@@ -843,7 +1491,8 @@ export async function executeTask(claimed, controllerOverride) {
       requestId,
       progress: (task.events || []).slice(),
       replyToMessageId: turn.replyToMessageId,
-      placeAtTail: task.request?.retry === true
+      placeAtTail: task.request?.retry === true,
+      images: collectedTurnImages.length > 0 ? collectedTurnImages : undefined
     });
     await markPlanStep(task, "save", "completed");
     task.result = {

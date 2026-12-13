@@ -40,7 +40,7 @@ const ANTHROPIC_HOSTS = new Set(["api.anthropic.com", "www.api.anthropic.com"]);
 const GOOGLE_GEMINI_HOSTS = new Set(["generativelanguage.googleapis.com"]);
 const OPENCODE_ZEN_HOSTS = new Set(["opencode.ai", "www.opencode.ai"]);
 const OPENROUTER_HOSTS = new Set(["openrouter.ai", "www.openrouter.ai"]);
-const PROVIDER_TYPES = ["openai_compatible", "openai_responses", "anthropic_compatible", "azure_openai", "watsonx", "local_gateway", "native", "qoder_cloud_agents"];
+const PROVIDER_TYPES = ["openai_compatible", "openai_responses", "anthropic_compatible", "azure_openai", "watsonx", "local_gateway", "native", "qoder_cloud_agents", "cloudflare_workers_ai", "pollinations"];
 const WATSONX_VERSION = "2024-10-08";
 const WATSONX_LISTING_VERSION = "2024-10-10";
 const WATSONX_IAM_URL = () => process.env.WATSONX_IAM_URL || "https://iam.cloud.ibm.com/identity/token";
@@ -1605,6 +1605,9 @@ async function qoderCompletion(params, signal) {
 export function resolveToolTransport(baseUrl, model, providerType = "openai_compatible") {
   const type = normalizeProviderType(providerType);
   if (type === "qoder_cloud_agents") return "qoder_custom";
+  // Workers AI's run endpoint has no documented native tool contract through
+  // this adapter, so tool work uses the validated text protocol there.
+  if (type === "cloudflare_workers_ai") return "text";
   if (type === "watsonx" && !isOpenCodeZenBase(baseUrl)) return "text";
   if (usesAnthropicApi(baseUrl, model, type)) return "anthropic";
   if (usesResponsesApi(baseUrl, model, type)) return "openai_responses";
@@ -1623,7 +1626,7 @@ export function usesResponsesApi(baseUrl, model, providerType = "openai_compatib
   if (isOpenCodeZenBase(baseUrl)) return opencodeZenProtocol(model) === "responses";
   const type = normalizeProviderType(providerType);
   if (type === "openai_responses") return true;
-  if (type === "anthropic_compatible" || type === "azure_openai" || type === "watsonx" || type === "qoder_cloud_agents") return false;
+  if (type === "anthropic_compatible" || type === "azure_openai" || type === "watsonx" || type === "qoder_cloud_agents" || type === "cloudflare_workers_ai" || type === "pollinations") return false;
   const normalized = normalizeBaseUrl(baseUrl);
   let host;
   try {
@@ -1634,9 +1637,41 @@ export function usesResponsesApi(baseUrl, model, providerType = "openai_compatib
   return isAgentRouterHost(host) && /^gpt-/i.test(String(model ?? "").trim());
 }
 
+/** The account-scoped Workers AI base (`.../accounts/{id}`) a Cloudflare
+ * provider config stores in its baseUrl, or "" when it is missing. */
+export function cloudflareAccountBase(baseUrl) {
+  try {
+    const normalized = normalizeBaseUrl(baseUrl);
+    const match = /^(https?:\/\/[^/]+\/client\/v4\/accounts\/[^/]+)\/?$/.exec(normalized);
+    if (match) return match[1];
+    if (/^https?:\/\/api\.cloudflare\.com\/client\/v4\/?$/.test(normalized)) return "";
+    return normalized.replace(/\/ai\/run\/.*$/, "").replace(/\/ai\/models.*$/, "");
+  } catch {
+    return "";
+  }
+}
+
+export function cloudflareAccountId(baseUrl) {
+  const match = /\/accounts\/([^/]+)\/?$/.exec(cloudflareAccountBase(baseUrl) || "");
+  return match?.[1] || "";
+}
+
+export function cloudflareRunUrl(baseUrl, model) {
+  const accountBase = cloudflareAccountBase(baseUrl);
+  if (!cloudflareAccountId(baseUrl)) {
+    throw new ProviderError(
+      "Cloudflare Workers AI needs your account ID. Re-enter it in API Settings and save.",
+      400,
+      "invalid_base_url"
+    );
+  }
+  return `${accountBase}/ai/run/${model}`;
+}
+
 export function resolveChatEndpoint(baseUrl, model, providerType = "openai_compatible", { stream = false } = {}) {
   if (isOpenCodeZenBase(baseUrl)) return opencodeZenEndpoint(baseUrl, model);
   const type = normalizeProviderType(providerType);
+  if (type === "cloudflare_workers_ai") return cloudflareRunUrl(baseUrl, model);
   if (type === "anthropic_compatible") return `${anthropicBaseUrl(baseUrl)}/messages`;
   if (type === "watsonx") return `${watsonxBaseUrl(baseUrl)}/text/chat${stream ? "_stream" : ""}?version=${WATSONX_VERSION}`;
   // Qoder has no completions endpoint; a turn is created as a session and the
@@ -1986,6 +2021,21 @@ const CONTEXT_LIMIT_ERROR_CODE = /context[_-]?(?:length|window)|context_limit|st
 const CONTEXT_LIMIT_ERROR_TEXT = /context (?:length|window)[^.\n]{0,60}(?:exceed|too (?:long|large|small)|maximum|max|limit)|(?:maximum|max)[^.\n]{0,20}context (?:length|window)|(?:prompt|input|messages?|conversation|chat)[^.\n]{0,80}\btoo (?:long|large|big)\b|conversation is too large|input length exceeds (?:the )?context|too many tokens|exceed(?:s|ed)? (?:the )?(?:model'?s )?(?:maximum|max|available) (?:context|tokens|input)|string too long for/i;
 export const CONTEXT_LIMIT_MESSAGE =
   "This conversation is too long for this model. Continue in a new chat to keep going.";
+
+/**
+ * A bare internal test/failure marker (e.g. "NOTEPAD_TEST_STEP_FAILED
+ * code=unknown at tool #1") is not an answer. Some providers — notably
+ * scripted QA fakes left in a test mode — return these as ordinary content,
+ * and a greeting must never be answered with one. Callers treat a marker as
+ * a provider failure so retry/failover moves on to a real answer.
+ */
+const INTERNAL_FAILURE_MARKER =
+  /^[A-Z][A-Z0-9_]*_(?:STEP_FAILED|TEST_FAILED|TEST_BLOCKED|TEST_PARTIAL|TEST_VERIFIED|BLOCKED|PARTIAL)\b/;
+export function isInternalFailureMarker(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed || trimmed.length > 300) return false;
+  return INTERNAL_FAILURE_MARKER.test(trimmed);
+}
 
 export function classifyProviderFailure({ status = null, payload = null, message = "" } = {}) {
   const fields = providerErrorFields(payload);
@@ -2510,6 +2560,139 @@ async function authHeaders(apiKey, providerType = "openai_compatible", baseUrl =
 export async function listProviderModels({ baseUrl, apiKey, providerType = "openai_compatible", authMode = "pat", openapiBaseUrl = "" }, signal) {
   const type = normalizeProviderType(providerType);
   if (type === "qoder_cloud_agents") return qoderListModels(qoderCredentials({ baseUrl, apiKey, authMode, openapiBaseUrl }), signal);
+  if (type === "cloudflare_workers_ai") {
+    const accountBase = cloudflareAccountBase(baseUrl);
+    if (!cloudflareAccountId(baseUrl)) {
+      throw new ProviderError(
+        "Cloudflare Workers AI needs your account ID before models can be listed. Enter it in API Settings, or type a model ID manually.",
+        400,
+        "invalid_base_url"
+      );
+    }
+    const entries = [];
+    let page = 1;
+    let totalPages = 1;
+    while (page <= totalPages && page <= 5) {
+      const url = `${accountBase}/ai/models/search?page=${page}&per_page=100`;
+      let response;
+      try {
+        response = await guardedProviderFetch(url, {
+          method: "GET",
+          headers: await authHeaders(apiKey, type, baseUrl),
+          signal: signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+        });
+      } catch (error) {
+        if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+          throw new ProviderError("Timed out while contacting the provider's model list endpoint.", null, "timeout");
+        }
+        if (error instanceof ProviderError) throw error;
+        throw networkError(error, url);
+      }
+      if (!response.ok) {
+        const payload = await readJsonSafely(response);
+        if (page === 1 && response.status === 404) {
+          throw new ProviderError(
+            "Cloudflare model listing is unavailable for this account. Enter a Workers AI model ID manually (for example @cf/meta/llama-3.1-8b-instruct).",
+            response.status,
+            "unsupported_listing"
+          );
+        }
+        if (page === 1) {
+          throw providerHttpError(url, response.status, payload, parseRetryAfter(response.headers.get("retry-after")), response.headers);
+        }
+        break;
+      }
+      const payload = await readJsonSafely(response);
+      const pageEntries = Array.isArray(payload?.result) ? payload.result : Array.isArray(payload?.result?.models) ? payload.result.models : null;
+      if (!pageEntries) {
+        if (page === 1) {
+          throw new ProviderError("Cloudflare did not return a model list. Enter the model ID manually.", response.status, "unsupported_listing");
+        }
+        break;
+      }
+      entries.push(...pageEntries);
+      const info = payload?.result_info || payload?.result?.result_info || {};
+      const reportedPages = Number(info.total_pages);
+      totalPages = Number.isFinite(reportedPages) && reportedPages > 0 ? reportedPages : page;
+      if (pageEntries.length < 100) break;
+      page += 1;
+    }
+    return entries
+      .map(entry => {
+        const id = typeof entry?.name === "string" ? entry.name : typeof entry?.id === "string" ? entry.id : null;
+        if (!id) return null;
+        const task = typeof entry?.task?.name === "string" ? entry.task.name : "";
+        // Capability comes from the provider's own task classification, never
+        // from the model name alone. Live Workers AI tasks include
+        // "Text-to-Image", "Text Generation", "Image-to-Text" and
+        // "Image Classification" alongside unrelated tasks (embeddings,
+        // speech) that chat/image routing must not offer.
+        const capabilities = {};
+        if (/text[-\s]to[-\s]image|image\s*generation/i.test(task)) capabilities.imageGeneration = true;
+        if (/text generation|chat|llm/i.test(task)) capabilities.text = true;
+        if (/image-to-text|image classification/i.test(task)) capabilities.vision = true;
+        if (/embeddings/i.test(task)) capabilities.embeddings = true;
+        if (!capabilities.text && !capabilities.imageGeneration && !capabilities.vision) return null;
+        return { id, ownedBy: "Cloudflare Workers AI", task: task || undefined, capabilities };
+      })
+      .filter(Boolean)
+      .slice(0, 1000);
+  }
+  if (type === "pollinations") {
+    let origin;
+    try {
+      origin = new URL(normalizeBaseUrl(baseUrl)).origin;
+    } catch {
+      origin = "https://gen.pollinations.ai";
+    }
+    const fetchIds = async path => {
+      const response = await guardedProviderFetch(`${origin}${path}`, {
+        method: "GET",
+        headers: { Accept: "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+        signal: signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+      });
+      if (!response.ok) {
+        throw providerHttpError(`${origin}${path}`, response.status, await readJsonSafely(response), parseRetryAfter(response.headers.get("retry-after")), response.headers);
+      }
+      return readJsonSafely(response);
+    };
+    const byId = new Map();
+    let firstError = null;
+    try {
+      const payload = await fetchIds("/v1/models");
+      for (const entry of Array.isArray(payload?.data) ? payload.data : []) {
+        if (typeof entry?.id === "string" && entry.id) {
+          byId.set(entry.id, {
+            id: entry.id,
+            ownedBy: typeof entry?.owned_by === "string" ? entry.owned_by : undefined,
+            capabilities: normalizeCapabilities(entry)
+          });
+        }
+      }
+    } catch (error) {
+      firstError = error;
+    }
+    // Image models live in their own catalog; merge them so the selector can
+    // offer generation models alongside chat models.
+    try {
+      const imagePayload = await fetchIds("/image/models");
+      const entries = Array.isArray(imagePayload) ? imagePayload : imagePayload?.data || [];
+      for (const entry of entries) {
+        const id = typeof entry?.name === "string" ? entry.name : typeof entry?.id === "string" ? entry.id : null;
+        // Presence in the provider's own image catalog is the verified
+        // image-generation signal for this provider.
+        if (id && !byId.has(id)) byId.set(id, {
+          id,
+          ownedBy: typeof entry?.publisher === "string" ? entry.publisher : undefined,
+          capabilities: { imageGeneration: true }
+        });
+      }
+    } catch (error) {
+      if (!firstError) firstError = error;
+    }
+    if (byId.size === 0 && firstError) throw firstError;
+    return [...byId.values()].slice(0, 1000);
+  }
   const zen = isOpenCodeZenBase(baseUrl);
   const google = isGoogleGeminiBase(baseUrl);
   let url;
@@ -3113,7 +3296,102 @@ export function isToolContractRejection(error) {
   });
 }
 
-export async function chatCompletion({ baseUrl, apiKey, model, messages, temperature, maxTokens, providerType = "openai_compatible", authMode = "pat", openapiBaseUrl = "", reasoning, requestId = null, attempt = null, tools = null, toolChoice = null, conversationId = null }, signal) {
+function cloudflareResultText(payload) {
+  const result = payload?.result;
+  if (typeof result?.response === "string") return result.response;
+  if (typeof result?.choices?.[0]?.message?.content === "string") return result.choices[0].message.content;
+  if (typeof result?.output === "string") return result.output;
+  if (typeof result?.text === "string") return result.text;
+  if (typeof payload?.response === "string") return payload.response;
+  return "";
+}
+
+function flattenMessagesForPrompt(messages) {
+  return (Array.isArray(messages) ? messages : [])
+    .map(message => {
+      const content = typeof message?.content === "string"
+        ? message.content
+        : Array.isArray(message?.content)
+          ? message.content.map(part => (typeof part?.text === "string" ? part.text : "")).join("")
+          : "";
+      return `${String(message?.role || "user").toUpperCase()}: ${content}`;
+    })
+    .join("\n\n");
+}
+
+async function cloudflareCompletion({ baseUrl, apiKey, model, messages, temperature, maxTokens, tools, requestId, attempt }, signal) {
+  const type = "cloudflare_workers_ai";
+  const url = cloudflareRunUrl(baseUrl, model);
+  const context = { requestId, attempt, model };
+  const hasTools = Array.isArray(tools) && tools.length > 0;
+  const outgoing = hasTools ? withTextToolProtocol(flattenToolHistory(messages), tools) : messages;
+  const send = async requestBody => {
+    try {
+      return await guardedProviderFetch(url, {
+        method: "POST",
+        headers: { ...(await authHeaders(apiKey, type, baseUrl)), "Content-Type": "application/json" },
+        body: JSON.stringify(requestBody),
+        signal: signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+      });
+    } catch (error) {
+      if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+        if (signal?.aborted && error?.name !== "TimeoutError") {
+          throw new ProviderError("Request cancelled.", null, "cancelled");
+        }
+        throw attachProviderDiagnostic(
+          new ProviderError("Timed out while waiting for Cloudflare Workers AI.", null, "timeout"),
+          { url, context, classification: { category: "timeout", classification: "transient", retryable: true } }
+        );
+      }
+      if (error instanceof ProviderError) throw error;
+      throw networkError(error, url, context);
+    }
+  };
+  const withOptions = body => {
+    if (Number.isFinite(temperature)) body.temperature = temperature;
+    if (Number.isFinite(maxTokens)) body.max_tokens = maxTokens;
+    return body;
+  };
+  let response = await send(withOptions({ messages: serializeMessages(outgoing) }));
+  if (!response.ok && response.status === 400) {
+    // Some Workers AI models accept a plain prompt but not a messages array.
+    response = await send(withOptions({ prompt: flattenMessagesForPrompt(outgoing) }));
+  }
+  if (!response.ok) {
+    const failure = await readJsonSafely(response);
+    throw providerHttpError(url, response.status, failure, parseRetryAfter(response.headers.get("retry-after")), response.headers, context);
+  }
+  const payload = await readJsonSafely(response);
+  if (payload?.success === false) {
+    const detail = payload?.errors?.[0]?.message || "Cloudflare Workers AI rejected the request.";
+    throw new ProviderError(detail, response.status, "provider_error");
+  }
+  let content = cloudflareResultText(payload);
+  let toolCalls = [];
+  if (hasTools) {
+    const parsed = parseTextToolCalls(content, tools);
+    content = parsed.content;
+    toolCalls = parsed.toolCalls;
+  }
+  if (!content && toolCalls.length === 0) {
+    const emptyError = attachProviderDiagnostic(
+      new ProviderError("Cloudflare Workers AI returned an empty or unexpected response.", response.status, "empty_response"),
+      { url, status: response.status, context, headers: response.headers, classification: { category: "empty_response", classification: "permanent", retryable: false } }
+    );
+    throw emptyError;
+  }
+  return {
+    content,
+    toolTransport: hasTools ? "text" : "openai_chat",
+    finishReason: null,
+    ...(toolCalls.length > 0 ? {
+      toolCalls,
+      assistantMessage: { role: "assistant", content: content || null, tool_calls: toolCalls }
+    } : {})
+  };
+}
+
+async function chatCompletionImpl({ baseUrl, apiKey, model, messages, temperature, maxTokens, providerType = "openai_compatible", authMode = "pat", openapiBaseUrl = "", reasoning, requestId = null, attempt = null, tools = null, toolChoice = null, conversationId = null }, signal) {
   const type = normalizeProviderType(providerType);
   const hasTools = Array.isArray(tools) && tools.length > 0;
   if (type === "qoder_cloud_agents") {
@@ -3121,6 +3399,12 @@ export async function chatCompletion({ baseUrl, apiKey, model, messages, tempera
     // conversation stays in its native shape and calls come back on the stream.
     return qoderCompletion(
       { baseUrl, apiKey, authMode, openapiBaseUrl, model, messages, conversationId, requestId, attempt, tools: hasTools ? tools : null },
+      signal
+    );
+  }
+  if (type === "cloudflare_workers_ai") {
+    return cloudflareCompletion(
+      { baseUrl, apiKey, model, messages, temperature, maxTokens, tools, requestId, attempt },
       signal
     );
   }
@@ -3239,10 +3523,18 @@ export async function chatCompletion({ baseUrl, apiKey, model, messages, tempera
         { url, status: response.status, context, headers: response.headers, classification: { category: "output_limit", classification: "permanent", retryable: false } }
       );
     }
-    throw attachProviderDiagnostic(
+    const shape = {
+      finishReason: payload?.choices?.[0]?.finish_reason ?? null,
+      choiceCount: Array.isArray(payload?.choices) ? payload.choices.length : 0,
+      contentKind: content ? "text" : "empty",
+      toolCallCount: toolCalls.length
+    };
+    const emptyError = attachProviderDiagnostic(
       new ProviderError("The provider returned an empty or unexpected response.", response.status, "empty_response"),
       { url, status: response.status, context, headers: response.headers, classification: { category: "empty_response", classification: "permanent", retryable: false } }
     );
+    emptyError.responseShape = shape;
+    throw emptyError;
   }
   return {
     content,
@@ -3259,6 +3551,20 @@ export async function chatCompletion({ baseUrl, apiKey, model, messages, tempera
       }
     } : {})
   };
+}
+
+export async function chatCompletion(args, signal) {
+  const result = await chatCompletionImpl(args, signal);
+  const text = typeof result?.content === "string" ? result.content : "";
+  const hasToolCalls = Array.isArray(result?.toolCalls) && result.toolCalls.length > 0;
+  if (!hasToolCalls && isInternalFailureMarker(text)) {
+    throw new ProviderError(
+      "The model returned an internal failure marker instead of an answer.",
+      200,
+      "empty_response"
+    );
+  }
+  return result;
 }
 
 export async function startChatCompletionStream({ baseUrl, apiKey, model, messages, temperature, maxTokens, providerType = "openai_compatible", authMode = "pat", openapiBaseUrl = "", reasoning, requestId = null, attempt = null, responseTimeoutMs = null, conversationId = null, tools = null, toolChoice = null }, signal) {
@@ -3280,6 +3586,25 @@ export async function startChatCompletionStream({ baseUrl, apiKey, model, messag
     }, responseTimeoutMs);
     responseTimer.unref?.();
     requestSignal = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal;
+  }
+
+  if (type === "cloudflare_workers_ai") {
+    // Workers AI streaming varies by model; the run endpoint's completed
+    // result is delivered as one OpenAI-shaped SSE chunk so the existing
+    // stream consumer sees identical events either way.
+    try {
+      const result = await cloudflareCompletion(
+        { baseUrl, apiKey, model, messages, temperature, maxTokens },
+        requestSignal ?? AbortSignal.timeout(STREAM_TIMEOUT_MS)
+      );
+      const chunk = JSON.stringify({ choices: [{ delta: { content: result.content } }] });
+      return new Response(`data: ${chunk}\n\ndata: [DONE]\n\n`, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" }
+      });
+    } finally {
+      if (responseTimer) clearTimeout(responseTimer);
+    }
   }
 
   if (type === "qoder_cloud_agents") {

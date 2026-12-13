@@ -16,6 +16,7 @@ import {
   isGoogleGeminiBase,
   isOpenCodeZenBase,
   isOpenCodeZenFreeModel,
+  isInternalFailureMarker,
   isQuotaExhaustedError,
   isRetryableProviderError,
   listProviderModels,
@@ -307,6 +308,35 @@ test("sends POST to /v1/chat/completions for streaming and non-streaming request
     assert.equal(requests[0].body.model, "gpt-5.6-sol");
     assert.equal(requests[0].body.stream, false);
     assert.equal(requests[1].body.stream, true);
+  } finally {
+    await close(server);
+  }
+});
+
+test("internal failure markers are never accepted as an answer", async () => {
+  assert.equal(isInternalFailureMarker("NOTEPAD_TEST_STEP_FAILED code=unknown at tool #1"), true);
+  assert.equal(isInternalFailureMarker("COMPUTER_USE_STEP_FAILED code=window_not_found"), true);
+  assert.equal(isInternalFailureMarker("Hello! How can I help you today?"), false);
+  assert.equal(isInternalFailureMarker("The test failed because the window moved. Here is the fix: ..."), false);
+  assert.equal(isInternalFailureMarker(""), false);
+
+  const { server, port } = await listen(async (req, res) => {
+    await readBody(req);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      choices: [{ message: { content: "NOTEPAD_TEST_STEP_FAILED code=unknown at tool #1" }, finish_reason: "stop" }]
+    }));
+  });
+  try {
+    await assert.rejects(
+      chatCompletion({
+        baseUrl: `http://127.0.0.1:${port}/v1/`,
+        apiKey: "sk-test-provider-key",
+        model: "fake-model-mini",
+        messages: [{ role: "user", content: "hii" }]
+      }),
+      error => error instanceof ProviderError && error.code === "empty_response"
+    );
   } finally {
     await close(server);
   }
@@ -1326,4 +1356,131 @@ test("a retry loop stops immediately when the caller aborts", async () => {
     error => error.code === "cancelled"
   );
   assert.equal(operationCalls, 1, "an aborted retry loop must not call the provider again");
+});
+
+test("Cloudflare Workers AI runs chat through the account-scoped run endpoint", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url: String(url), options });
+    return new Response(JSON.stringify({ success: true, result: { response: "hello from workers ai" } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  };
+  try {
+    const completion = await chatCompletion({
+      baseUrl: "https://api.cloudflare.com/client/v4/accounts/acct-12345678",
+      apiKey: "cf-token-test",
+      providerType: "cloudflare_workers_ai",
+      model: "@cf/meta/llama-3.1-8b-instruct",
+      messages: [{ role: "system", content: "Be brief." }, { role: "user", content: "Say hello" }]
+    });
+    assert.equal(completion.content, "hello from workers ai");
+    assert.equal(calls.length, 1);
+    assert.equal(
+      calls[0].url,
+      "https://api.cloudflare.com/client/v4/accounts/acct-12345678/ai/run/@cf/meta/llama-3.1-8b-instruct"
+    );
+    assert.equal(calls[0].options.headers.Authorization, "Bearer cf-token-test");
+    const body = JSON.parse(calls[0].options.body);
+    assert.deepEqual(body.messages, [{ role: "system", content: "Be brief." }, { role: "user", content: "Say hello" }]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Cloudflare falls back to a flattened prompt when messages are rejected", async () => {
+  const originalFetch = globalThis.fetch;
+  const bodies = [];
+  globalThis.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    bodies.push(body);
+    if (body.messages) {
+      return new Response(JSON.stringify({ success: false, errors: [{ message: "bad request" }] }), { status: 400, headers: { "Content-Type": "application/json" } });
+    }
+    return new Response(JSON.stringify({ success: true, result: { response: "prompt ok" } }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  try {
+    const completion = await chatCompletion({
+      baseUrl: "https://api.cloudflare.com/client/v4/accounts/acct-12345678",
+      apiKey: "cf-token-test",
+      providerType: "cloudflare_workers_ai",
+      model: "@cf/meta/llama-3.1-8b-instruct",
+      messages: [{ role: "user", content: "Hi" }]
+    });
+    assert.equal(completion.content, "prompt ok");
+    assert.equal(bodies.length, 2);
+    assert.match(bodies[1].prompt, /USER: Hi/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Cloudflare model discovery reads the account search endpoint", async () => {
+  const originalFetch = globalThis.fetch;
+  const urls = [];
+  globalThis.fetch = async url => {
+    urls.push(String(url));
+    return new Response(JSON.stringify({
+      success: true,
+      result: [
+        { name: "@cf/meta/llama-3.1-8b-instruct", task: { name: "Text Generation" } },
+        { name: "@cf/black-forest-labs/flux-1-schnell", task: { name: "Text to Image" } },
+        { name: "@cf/some/embedding", task: { name: "Text Embedding" } }
+      ]
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  try {
+    const models = await listProviderModels({
+      baseUrl: "https://api.cloudflare.com/client/v4/accounts/acct-12345678",
+      apiKey: "cf-token-test",
+      providerType: "cloudflare_workers_ai"
+    });
+    assert.match(urls[0], /\/accounts\/acct-12345678\/ai\/models\/search/);
+    // Chat and image models stay listed (generation routing needs the flux
+    // model); unrelated tasks such as embeddings are filtered out.
+    assert.deepEqual(models.map(model => model.id), ["@cf/meta/llama-3.1-8b-instruct", "@cf/black-forest-labs/flux-1-schnell"]);
+    // Capabilities come from the provider's task classification, never the name.
+    assert.equal(models[0].capabilities.text, true);
+    assert.notEqual(models[0].capabilities.imageGeneration, true);
+    assert.equal(models[1].capabilities.imageGeneration, true);
+    assert.equal(models[1].task, "Text to Image");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Pollinations discovery merges the OpenAI catalog with image models", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    const href = String(url);
+    if (href.includes("/image/models")) {
+      return new Response(JSON.stringify([{ name: "black-forest-labs/flux.1-schnell" }, { name: "openai/gpt-5.4-nano" }]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    return new Response(JSON.stringify({ object: "list", data: [{ id: "openai/gpt-5.4-nano" }, { id: "meta/muse-ember" }] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  };
+  try {
+    const models = await listProviderModels({
+      baseUrl: "https://gen.pollinations.ai/v1",
+      apiKey: "sk-test",
+      providerType: "pollinations"
+    });
+    const ids = models.map(model => model.id);
+    assert.ok(ids.includes("openai/gpt-5.4-nano"));
+    assert.ok(ids.includes("black-forest-labs/flux.1-schnell"));
+    assert.equal(new Set(ids).size, ids.length, "merged catalog has no duplicates");
+    // Models that only exist in the provider's image catalog are flagged
+    // image-generation; chat-catalog models are not.
+    assert.equal(models.find(model => model.id === "black-forest-labs/flux.1-schnell")?.capabilities?.imageGeneration, true);
+    assert.notEqual(models.find(model => model.id === "meta/muse-ember")?.capabilities?.imageGeneration, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

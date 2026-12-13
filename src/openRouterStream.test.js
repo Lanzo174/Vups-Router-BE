@@ -140,7 +140,7 @@ test("a streamed answer forwards the provider's final usage metadata", async () 
       messages: [
         { role: "user", content: "First question" },
         { role: "assistant", content: "First answer" },
-        { role: "user", content: "Hello" }
+        { role: "user", content: "Hello, tell me about yourself" }
       ]
     }
   });
@@ -157,7 +157,7 @@ test("a streamed answer forwards the provider's final usage metadata", async () 
   assert.equal(upstream.messages[0].role, "system", "the chat-mode system prompt reaches the provider");
   assert.equal(upstream.messages.length, 4, "the whole conversation history reaches the provider");
   assert.equal(upstream.messages[1].content, "First question");
-  assert.equal(upstream.messages.at(-1).content, "Hello");
+  assert.equal(upstream.messages.at(-1).content, "Hello, tell me about yourself");
 });
 
 test("reasoning text becomes its own step and never enters the answer", async () => {

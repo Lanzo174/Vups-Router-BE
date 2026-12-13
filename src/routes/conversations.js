@@ -1,7 +1,7 @@
 import { Router } from "express";
 import mongoose from "mongoose";
 import connectToDatabase from "../db.js";
-import Conversation from "../conversation.js";
+import Conversation, { sanitizeMessageImages } from "../conversation.js";
 import Artifact from "../artifact.js";
 import { requireAuth } from "../middleware.js";
 import { conversationTaskState, tasksForConversations } from "../taskStore.js";
@@ -55,6 +55,22 @@ function serializeMessage(message) {
     ...(message.feedback ? { feedback: message.feedback } : {}),
     ...(Array.isArray(message.attachments) && message.attachments.length > 0
       ? { attachments: message.attachments.map(attachment => ({ name: attachment.name, mimeType: attachment.mimeType, bytes: attachment.bytes })) }
+      : {}),
+    ...(Array.isArray(message.images) && message.images.length > 0
+      ? {
+          images: message.images.map(image => ({
+            dataUrl: image.dataUrl,
+            mimeType: image.mimeType,
+            name: image.name,
+            width: image.width,
+            height: image.height,
+            ...(image.path ? { path: image.path } : {}),
+            ...(image.sha256 ? { sha256: image.sha256 } : {}),
+            ...(image.imageUrl ? { imageUrl: image.imageUrl } : {}),
+            ...(image.pageUrl ? { pageUrl: image.pageUrl } : {}),
+            ...(image.provider ? { provider: image.provider } : {})
+          }))
+        }
       : {}),
     ...(Array.isArray(message.artifacts) && message.artifacts.length > 0
       ? {
@@ -224,21 +240,67 @@ router.post("/:id/messages", async (req, res, next) => {
     }
     const role = req.body?.role === "assistant" ? "assistant" : "user";
     const content = typeof req.body?.content === "string" ? req.body.content : "";
-    if (!content.trim()) return res.status(400).json({ message: "A message needs some text." });
+    const messageId = typeof req.body?.messageId === "string" ? req.body.messageId.trim().slice(0, 120) : "";
+    // Lifecycle fields a client-side turn carries when it settles locally
+    // (a failed desktop turn, an interrupted stream): status, the machine
+    // error code, the progress log it really ran, and delivered screenshots.
+    const status = ["completed", "interrupted", "failed"].includes(req.body?.status) ? req.body.status : undefined;
+    const errorCode = typeof req.body?.errorCode === "string" ? req.body.errorCode.trim().slice(0, 60) : "";
+    let progress;
+    if (Array.isArray(req.body?.progress)) {
+      progress = req.body.progress.slice(0, 200).map(event => ({
+        seq: Number.isFinite(event?.seq) ? event.seq : 0,
+        at: typeof event?.at === "string" ? event.at.slice(0, 40) : new Date().toISOString(),
+        phase: typeof event?.phase === "string" ? event.phase.slice(0, 40) : "",
+        status: typeof event?.status === "string" ? event.status.slice(0, 40) : "",
+        message: typeof event?.message === "string" ? event.message.slice(0, 500) : "",
+        ...(typeof event?.tool === "string" && event.tool ? { tool: event.tool.slice(0, 80) } : {}),
+        ...(typeof event?.path === "string" && event.path ? { path: event.path.slice(0, 500) } : {}),
+        ...(typeof event?.code === "string" && event.code ? { code: event.code.slice(0, 60) } : {}),
+        ...(typeof event?.callId === "string" && event.callId ? { callId: event.callId.slice(0, 120) } : {}),
+        ...(typeof event?.key === "string" && event.key ? { key: event.key.slice(0, 120) } : {})
+      }));
+    }
+    const imageCheck = sanitizeMessageImages(req.body?.images);
+    if (imageCheck.error) return res.status(400).json({ message: imageCheck.error });
+    const images = imageCheck.images;
+    if (!content.trim() && !(messageId && images)) {
+      return res.status(400).json({ message: "A message needs some text." });
+    }
     if (content.length > MAX_MESSAGE_CHARS) {
       return res.status(413).json({ message: `A message must be ${MAX_MESSAGE_CHARS} characters or fewer.` });
     }
-    const messageId = typeof req.body?.messageId === "string" ? req.body.messageId.trim().slice(0, 120) : "";
     await connectToDatabase();
     const conversation = await Conversation.findOne({ _id: req.params.id, userId: req.userId })
-      .select("_id messages.messageId")
+      .select("_id messages.messageId messages.status")
       .lean();
     if (!conversation) return res.status(404).json({ message: "Conversation not found." });
     const entry = { role, content, createdAt: new Date() };
     if (messageId) entry.messageId = messageId;
-    // The same message id is never stored twice, so a retry after a lost
-    // answer writes nothing new.
-    if (!messageId || !conversation.messages?.some(message => message.messageId === messageId)) {
+    if (status) entry.status = status;
+    if (errorCode) entry.errorCode = errorCode;
+    if (progress?.length) entry.progress = progress;
+    if (images?.length) entry.images = images;
+    const existingMessage = messageId
+      ? conversation.messages?.find(message => message.messageId === messageId)
+      : null;
+    const existing = Boolean(existingMessage);
+    if (existing) {
+      // Merge onto the stored row only: lifecycle fields and images update,
+      // the original content/position never move and nothing duplicates. A
+      // completed row is never downgraded by a late merge.
+      const fields = {};
+      if (status && existingMessage.status !== "completed") fields["messages.$.status"] = status;
+      if (errorCode) fields["messages.$.errorCode"] = errorCode;
+      if (progress?.length) fields["messages.$.progress"] = progress;
+      if (images?.length) fields["messages.$.images"] = images;
+      if (Object.keys(fields).length > 0) {
+        await Conversation.updateOne(
+          { _id: req.params.id, userId: req.userId, "messages.messageId": messageId },
+          { $set: { ...fields, updatedAt: new Date() } }
+        );
+      }
+    } else {
       await Conversation.updateOne(
         { _id: req.params.id, userId: req.userId },
         { $push: { messages: { $each: [entry], $slice: -MAX_STORED_MESSAGES } }, $set: { updatedAt: new Date() } }

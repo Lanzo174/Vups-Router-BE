@@ -405,6 +405,11 @@ export async function recordToolOperation(task, entry) {
   // The operation id is the durable identity that makes a retry safe: a second
   // report for an id already recorded updates that row instead of adding one.
   const index = operations.findIndex(candidate => candidate.operationId === entry.operationId);
+  const existing = index >= 0 ? operations[index] : {};
+  const boundedText = (value, limit) => {
+    if (value === undefined) return undefined;
+    return String(value ?? "").slice(0, limit);
+  };
   const row = {
     operationId: progressText(entry.operationId, 80),
     callId: progressText(entry.callId, 120),
@@ -413,6 +418,9 @@ export async function recordToolOperation(task, entry) {
     status: entry.status || "pending",
     attempts: Number.isFinite(entry.attempts) ? entry.attempts : (index >= 0 ? operations[index].attempts + 1 : 1),
     code: progressText(entry.code, 60),
+    arguments: boundedText(entry.arguments, 20000) ?? String(existing.arguments || ""),
+    result: boundedText(entry.result, 20000) ?? String(existing.result || ""),
+    resultOk: typeof entry.resultOk === "boolean" ? entry.resultOk : existing.resultOk === true,
     startedAt: entry.startedAt || (index >= 0 ? operations[index].startedAt : new Date()),
     completedAt: entry.completedAt || null
   };
@@ -421,6 +429,82 @@ export async function recordToolOperation(task, entry) {
     : [...operations, row];
   await touch(task);
   return row;
+}
+
+/**
+ * Record the one result a pending operation may receive.
+ *
+ * The update is targeted at the matching array element and only while that
+ * element is still pending or running, so a duplicate report cannot overwrite
+ * the first result and two clients cannot execute the same operation twice
+ * through this store. The caller's in-memory row is updated only when the
+ * database accepted the write.
+ */
+export async function recordToolResult(task, operationId, { result = "", ok = false, code = "" } = {}) {
+  const id = progressText(operationId, 80);
+  if (!id) return false;
+  const operations = Array.isArray(task.toolOperations) ? task.toolOperations : [];
+  const index = operations.findIndex(candidate => candidate.operationId === id);
+  if (index < 0) return false;
+
+  const resultText = (typeof result === "string" ? result : JSON.stringify(result ?? "")).slice(0, 20000);
+  const resultCode = progressText(code, 60);
+  const completedAt = new Date();
+  const status = ok === true ? "completed" : (resultCode === "permission_denied" ? "denied" : "failed");
+  const written = await Task.updateOne(
+    {
+      taskId: task.taskId,
+      state: { $nin: TERMINAL_STATES },
+      "toolOperations.operationId": id
+    },
+    {
+      $set: {
+        "toolOperations.$[op].status": status,
+        "toolOperations.$[op].result": resultText,
+        "toolOperations.$[op].resultOk": ok === true,
+        "toolOperations.$[op].code": resultCode,
+        "toolOperations.$[op].completedAt": completedAt,
+        lastActivityAt: Date.now()
+      }
+    },
+    {
+      arrayFilters: [{
+        "op.operationId": id,
+        "op.status": { $in: ["pending", "running"] }
+      }]
+    }
+  );
+  if (written.matchedCount !== 1 || written.modifiedCount !== 1) return false;
+
+  task.toolOperations = operations.map((candidate, position) => (
+    position === index
+      ? {
+        ...candidate,
+        status,
+        result: resultText,
+        resultOk: ok === true,
+        code: resultCode,
+        completedAt
+      }
+      : candidate
+  ));
+  return true;
+}
+
+export function serializeToolOperation(operation, { detail = false } = {}) {
+  const row = operation || {};
+  return {
+    operationId: row.operationId || "",
+    callId: row.callId || "",
+    tool: row.tool || "",
+    path: row.path || "",
+    status: row.status || "pending",
+    attempts: Number.isFinite(row.attempts) ? row.attempts : 0,
+    code: row.code || "",
+    ...(detail && row.status === "pending" ? { arguments: row.arguments || "" } : {}),
+    startedAt: row.startedAt || null,
+    completedAt: row.completedAt || null
+  };
 }
 
 /**
@@ -722,6 +806,7 @@ export function taskSummary(task) {
     })),
     completedSteps: countPlanStep(task, "completed"),
     pendingSteps: countPlanStep(task, "pending") + countPlanStep(task, "blocked"),
+    toolOperations: (task.toolOperations || []).map(operation => serializeToolOperation(operation)),
     lastEvent: (task.events || []).slice(-1)[0] || null,
     eventCount: (task.events || []).length,
     retry: {
@@ -783,7 +868,7 @@ export function taskDetail(task, { events = true, eventLimit = 200 } = {}) {
       startedAt: row.startedAt,
       endedAt: row.endedAt
     })),
-    toolOperations: task.toolOperations || [],
+    toolOperations: (task.toolOperations || []).map(operation => serializeToolOperation(operation, { detail: true })),
     clarifications: task.clarifications || [],
     recovery: task.recovery || {},
     cancelRequestedAt: task.cancelRequestedAt || null,

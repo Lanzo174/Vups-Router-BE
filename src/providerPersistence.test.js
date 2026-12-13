@@ -182,6 +182,73 @@ test("deleting one provider keeps the other and promotes a fallback", async () =
   assert.equal(list.body.activeProviderId, "deepseek");
 });
 
+test("deleting the active provider removes only its embedded models and promotes the fallback", async () => {
+  const { cookie } = await signupUser();
+  await saveProvider(cookie, "keeprouter", {
+    provider: "KeepRouter",
+    model: "keep-chat",
+    models: ["keep-chat", "keep-reasoner"],
+    defaultModel: "keep-chat"
+  });
+  await saveProvider(cookie, "deleterouter", {
+    provider: "DeleteMeRouter",
+    model: "delete-chat",
+    models: ["delete-chat", "delete-reasoner"],
+    defaultModel: "delete-reasoner"
+  });
+
+  const missing = await api("/api/settings/providers/notsavedrouter", { method: "DELETE", cookie });
+  assert.equal(missing.status, 404);
+  let list = await api("/api/settings/providers", { cookie });
+  assert.equal(list.body.providers.length, 2, "a failed deletion changes nothing");
+
+  const deleted = await api("/api/settings/providers/deleterouter", { method: "DELETE", cookie });
+  assert.equal(deleted.status, 200);
+  list = await api("/api/settings/providers", { cookie });
+  assert.equal(list.body.providers.length, 1);
+  assert.equal(list.body.activeProviderId, "keeprouter");
+  assert.deepEqual(publicEntry(list.body.providers, "keeprouter").models, ["keep-chat", "keep-reasoner"]);
+  assert.equal(publicEntry(list.body.providers, "keeprouter").defaultModel, "keep-chat");
+  assert.equal(await ProviderConfig.countDocuments({ provider: "DeleteMeRouter" }), 0);
+  const kept = await ProviderConfig.find({ provider: "KeepRouter" }).select("models defaultModel");
+  assert.equal(kept.length, 1);
+  assert.deepEqual(kept[0].models.toObject(), ["keep-chat", "keep-reasoner"]);
+});
+
+test("deleting a provider removes its models from the Combo selection only", async () => {
+  const { cookie } = await signupUser();
+  await saveProvider(cookie, "keepcombo", {
+    provider: "KeepCombo",
+    model: "keep-combo-chat",
+    models: ["keep-combo-chat"],
+    defaultModel: "keep-combo-chat"
+  });
+  await saveProvider(cookie, "deletecombo", {
+    provider: "DeleteCombo",
+    model: "delete-combo-chat",
+    models: ["delete-combo-chat"],
+    defaultModel: "delete-combo-chat"
+  });
+  const state = await api("/api/combo", { cookie });
+  assert.equal(state.status, 200, state.text);
+  const byModel = model => state.body.catalog.models.find(row => row.model === model);
+  const selected = await api("/api/combo", {
+    method: "PUT",
+    cookie,
+    body: { selected: [byModel("keep-combo-chat"), byModel("delete-combo-chat")] }
+  });
+  assert.equal(selected.status, 200, selected.text);
+  assert.equal(selected.body.config.selected.length, 2);
+
+  const deleted = await api("/api/settings/providers/deletecombo", { method: "DELETE", cookie });
+  assert.equal(deleted.status, 200, deleted.text);
+
+  const after = await api("/api/combo", { cookie });
+  assert.deepEqual(after.body.config.selected.map(entry => entry.model), ["keep-combo-chat"]);
+  const providers = await api("/api/settings/providers", { cookie });
+  assert.deepEqual(providers.body.providers.map(entry => entry.providerId), ["keepcombo"]);
+});
+
 test("provider settings are owner-scoped and never leak keys", async () => {
   const owner = await signupUser();
   const stranger = await signupUser();

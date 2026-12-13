@@ -51,6 +51,7 @@ const FAILOVER_CODES = new Set([
   "concurrency_limit",
   "free_quota_exhausted",
   "quota_exhausted",
+  "quota_exceeded",
   "insufficient_credits",
   "model_not_offered"
 ]);
@@ -94,7 +95,8 @@ const FAILOVER_REASONS = {
   stream_error: "dropped the response stream",
   timeout: "timed out",
   session_busy: "is still finishing another turn",
-  empty_response: "returned no usable answer"
+  empty_response: "returned no usable answer",
+  model_not_offered: "is not offered by that provider"
 };
 
 const PERMANENT_REASONS = {
@@ -132,7 +134,7 @@ function normalizedCategory(error) {
 function normalizedCode(error) {
   const code = String(error?.code || "");
   if (code === "rate_limited") return "ambiguous_rate_limit";
-  if (code === "free_quota_exhausted" || code === "insufficient_credits") return "quota_exhausted";
+  if (code === "free_quota_exhausted" || code === "insufficient_credits" || code === "quota_exceeded") return "quota_exhausted";
   return code;
 }
 
@@ -149,14 +151,15 @@ export function comboFailoverCategory(error) {
   if (isQuotaExhaustedError(error)) return "quota_exhausted";
 
   const category = normalizedCategory(error);
-  if (FAILOVER_CATEGORIES.has(category)) return category;
-  if (PERMANENT_CATEGORIES.has(category)) return null;
-
   const code = normalizedCode(error);
   // A model the provider does not actually serve (HTTP 404 "not offered") is a
-  // model-level failure: skip it and try the next selected model. This is not a
-  // global configuration error, so it must not stop the whole Combo run.
+  // model-level failure: skip it and try the next selected model. This check
+  // must precede the permanent-category stop, or the classifier's own
+  // invalid_model category would end the run on the first candidate.
   if (code === "invalid_model" && Number(error?.status) === 404) return "model_not_offered";
+  if (Number(error?.status) === 404 && (code === "not_found" || code === "model_not_found")) return "model_not_offered";
+  if (FAILOVER_CATEGORIES.has(category)) return category;
+  if (PERMANENT_CATEGORIES.has(category)) return null;
   if (PERMANENT_CODES.has(code)) return null;
   if (FAILOVER_CODES.has(code)) return code;
 

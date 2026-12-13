@@ -21,7 +21,10 @@ const userSchema = new mongoose.Schema({
   modelType: { type: String, enum: ["custom", "free", null], default: null },
   aiUsage: {
     day: { type: String, default: "" },
-    count: { type: Number, default: 0 }
+    count: { type: Number, default: 0 },
+    // Per-provider-config daily counters: one exhausted provider bucket must
+    // not block other configured providers (Combo failover depends on it).
+    buckets: { type: mongoose.Schema.Types.Mixed, default: undefined }
   }
 }, { timestamps: true, versionKey: false });
 

@@ -60,6 +60,12 @@ function savedModelRows(config, visionByKey = new Map(), providerVision = new Ma
       model,
       label: model,
       group: config.provider,
+      capabilities: config.modelCapabilities?.[model] && typeof config.modelCapabilities[model] === "object"
+        ? config.modelCapabilities[model]
+        : null,
+      contextLength: Number.isFinite(config.modelCapabilities?.[model]?.contextLength)
+        ? config.modelCapabilities[model].contextLength
+        : null,
       // What this model can do with a picture, as the account recorded it.
       // Unknown stays unknown: an unknown model is never asked to read one.
       vision:
@@ -144,6 +150,8 @@ export async function comboCatalogForUser(userId, { offset = 0, limit = 0, query
       label: typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : model,
       group: "Shared · Free",
       vision: entry.vision === true,
+      capabilities: entry.capabilities && typeof entry.capabilities === "object" ? entry.capabilities : null,
+      contextLength: Number.isFinite(entry.contextLength) ? entry.contextLength : (entry.capabilities?.contextLength ?? null),
       available: entry.available !== false,
       sharedStatus: shared?.status ?? "unknown"
     });

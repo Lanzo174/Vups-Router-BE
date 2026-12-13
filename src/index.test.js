@@ -160,6 +160,7 @@ test("GET /api/health reports MongoDB, release metadata, features, and a request
   assert.equal(response.body.features.vupsRetry, true);
   assert.equal(response.body.features.vupsDiagnostics, true);
   assert.equal(typeof response.body.features.vupsImageGeneration, "boolean");
+  assert.equal(response.body.features.vupsConfigured, true);
   assert.equal(response.body.features.vupsTextModel, "fake-model-mini");
   assert.equal(response.body.features.vupsTextModelSource, "VUPS_UNDERLYING_MODEL");
   assert.equal(response.body.features.vupsMaxOutputTokens, 24576);
@@ -178,6 +179,26 @@ test("GET /api/health reports the active vision model without credentials", asyn
     assert.equal(response.body.features.vupsVisionModelSource, "VUPS_VISION_MODEL");
     assert.ok(!JSON.stringify(response.body).includes(FAKE_API_KEY));
   });
+});
+
+test("GET /api/health reports an unconfigured Vups chat surface without leaking credentials", async () => {
+  await withEnv(
+    {
+      VUPS_BASE_URL: undefined,
+      VUPS_API_KEY: undefined,
+      VUPS_UNDERLYING_MODEL: undefined,
+      OPENROUTER_API_KEY: undefined
+    },
+    async () => {
+      const response = await api("/api/health");
+      assert.equal(response.status, 200);
+      assert.equal(response.body.features.vupsConfigured, false);
+      assert.ok(!JSON.stringify(response.body).includes(FAKE_API_KEY));
+    }
+  );
+  const restored = await api("/api/health");
+  assert.equal(restored.status, 200);
+  assert.equal(restored.body.features.vupsConfigured, true);
 });
 
 test("unknown API routes return a JSON 404", async () => {
@@ -2257,7 +2278,9 @@ test("a shared desktop tool turn sends the real model upstream and the alias bac
           runId: `desktop_alias_${Date.now()}`,
           vups: true,
           model: "vups-v3-galax",
-          messages: [{ role: "user", content: "What is in my Downloads folder?" }]
+          // Action intent offers the full registry (inspect questions offer
+          // only observation/read tools by design).
+          messages: [{ role: "user", content: "Create a folder in my Downloads folder and tell me what is in it" }]
         }
       });
       assert.equal(response.status, 200, JSON.stringify(response.body));
@@ -2266,8 +2289,12 @@ test("a shared desktop tool turn sends the real model upstream and the alias bac
       const upstream = fakeProvider.state.chatRequests.at(-1)?.body;
       assert.equal(upstream.model, "fake-model-pro", "the public alias must never reach the provider");
       assert.ok(
-        Array.isArray(upstream.tools) && upstream.tools.length === DESKTOP_TOOL_NAMES.length,
-        "every registered local Windows tool is offered"
+        Array.isArray(upstream.tools) &&
+          DESKTOP_TOOL_NAMES.every(name => upstream.tools.some(tool => tool?.function?.name === name)) &&
+          ["ask_user", "web_search", "search_images", "generate_image"].every(name =>
+            upstream.tools.some(tool => tool?.function?.name === name)
+          ),
+        "every registered local Windows tool (plus the server tools) is offered"
       );
       assert.equal(response.body.model, "vups-v3-galax", "the client only ever sees the alias");
     });

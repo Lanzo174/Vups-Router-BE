@@ -14,6 +14,7 @@ import conversationsRoutes from "./routes/conversations.js";
 import chatRoutes from "./routes/chat.js";
 import comboRoutes from "./routes/combo.js";
 import imageRoutes from "./routes/images.js";
+import searchRoutes from "./routes/search.js";
 import adminRoutes from "./routes/admin.js";
 import pluginRoutes from "./routes/plugins.js";
 import taskRoutes from "./routes/tasks.js";
@@ -31,7 +32,7 @@ import { chatJsonBodyLimit } from "./chatImages.js";
 import { COMBO_CONFIG_BODY_LIMIT } from "./comboConfig.js";
 import { emailProviderConfiguration } from "./email.js";
 import { resetEmailDeliveryState } from "./resetDeliveryHealth.js";
-import { vupsExecutionConfiguration, vupsTextConfiguration, vupsVisionConfiguration } from "./vupsGalax.js";
+import { vupsChatConfigured, vupsExecutionConfiguration, vupsTextConfiguration, vupsVisionConfiguration } from "./vupsGalax.js";
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
@@ -138,6 +139,9 @@ app.use("/api", (_req, res, next) => {
 // chatImages.js (base64 inflates decoded bytes by ~4/3).
 const defaultJsonParser = express.json({ limit: "512kb" });
 const chatJsonParser = express.json({ limit: chatJsonBodyLimit() });
+// Message appends can carry screenshot/generated image data URLs (bounded
+// by MAX_MESSAGE_IMAGE_CHARS × MAX_MESSAGE_IMAGES in conversation.js).
+const messageImagesParser = express.json({ limit: "16mb" });
 // Saving a Combo configuration carries the whole selection, and the selection
 // may be as large as the account's library. That body becomes one document, so
 // its limit is the document's own ceiling rather than an arbitrary model count.
@@ -150,6 +154,11 @@ app.use((req, res, next) => {
     req.path.startsWith("/api/combo/chat/") ||
     (req.method === "POST" && (req.path === "/api/tasks" || req.path === "/api/tasks/"));
   const isComboConfigRoute = req.method === "PUT" && req.path === "/api/combo";
+  const isMessageAppendRoute =
+    req.method === "POST" &&
+    req.path.startsWith("/api/conversations/") &&
+    req.path.endsWith("/messages");
+  if (isMessageAppendRoute) return messageImagesParser(req, res, next);
   if (isChatRoute) return chatJsonParser(req, res, next);
   if (isComboConfigRoute) return comboConfigParser(req, res, next);
   return defaultJsonParser(req, res, next);
@@ -164,10 +173,37 @@ app.get("/", (_req, res) => res.json({
   status: "online"
 }));
 
+// Provider reachability is reported separately from backend health so the
+// client can tell "backend down" from "AI provider down". The check is a
+// keyed model-list request (no inference, no spend), cached for a minute so
+// health polls never hammer the provider, and unknown (null) whenever no
+// server-level OpenRouter key is configured to probe with.
+let providerProbeCache = { at: 0, reachable: null };
+async function probeProviderReachable() {
+  const key = String(process.env.OPENROUTER_API_KEY || "").trim();
+  if (!key) return null;
+  const now = Date.now();
+  if (now - providerProbeCache.at < 60000) return providerProbeCache.reachable;
+  let reachable = false;
+  try {
+    const response = await fetch("https://openrouter.ai/api/v1/models", {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(2500)
+    });
+    reachable = response.ok;
+    await response.text().catch(() => "");
+  } catch {
+    reachable = false;
+  }
+  providerProbeCache = { at: now, reachable };
+  return reachable;
+}
+
 app.get("/api/health", async (_req, res) => {
   try {
     await connectToDatabase();
     await mongoose.connection.db.admin().ping();
+    const providerReachable = await probeProviderReachable();
     const vision = vupsVisionConfiguration();
     const text = vupsTextConfiguration();
     const execution = vupsExecutionConfiguration();
@@ -178,6 +214,7 @@ app.get("/api/health", async (_req, res) => {
       service: "VupsRouter",
       status: "online",
       database: "connected",
+      providerReachable,
       environment: process.env.NODE_ENV || "development",
       release: (process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || "unknown").slice(0, 40),
       // Which half of the job this process is, and whether it can see the other half. A deployed
@@ -201,6 +238,7 @@ app.get("/api/health", async (_req, res) => {
         passwordResetEmailDelivery: delivery.failing ? "failing" : "ok",
         vupsRetry: true,
         vupsDiagnostics: true,
+        vupsConfigured: vupsChatConfigured(),
         vupsImageGeneration: vision.enabled,
         vupsVisionModel: vision.model,
         vupsVisionModelSource: vision.source,
@@ -254,6 +292,7 @@ if (servesUserApi(role)) {
   app.use("/api/chat", chatRoutes);
   app.use("/api/combo", comboRoutes);
   app.use("/api/images", imageRoutes);
+  app.use("/api/search", searchRoutes);
   app.use("/api/plugins", pluginRoutes);
   app.use("/api/tasks", taskRoutes);
   app.use("/api/admin", adminRoutes);
@@ -286,6 +325,17 @@ app.use((error, req, res, _next) => {
       message: "The database is unavailable right now. Please try again shortly.",
       reason,
       hint
+    });
+  }
+  if (
+    error?.type === "entity.too.large" ||
+    error?.status === 413 ||
+    error?.statusCode === 413 ||
+    name === "PayloadTooLargeError"
+  ) {
+    return res.status(413).json({
+      message: "Request body is too large. Attach a smaller screenshot or image.",
+      code: "payload_too_large"
     });
   }
   if (name === "ValidationError") {

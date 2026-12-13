@@ -19,9 +19,10 @@ process.env.MONGODB_URI = mongod.getUri("vupsrouter_combo_test");
 const { default: app } = await import("./index.js");
 const { default: mongoose } = await import("mongoose");
 const { default: User } = await import("./user.js");
+const { consumeDailyQuota } = await import("./usage.js");
 const { default: ComboConfig, normalizeComboSettings, normalizeSelectedModels } = await import("./comboConfig.js");
 const { runAvailabilityChecks } = await import("./comboAvailability.js");
-const { COMBO_EXECUTION } = await import("./comboOrchestrator.js");
+const { COMBO_EXECUTION, classifyComboRequest, rankComboDescriptors } = await import("./comboOrchestrator.js");
 const { startFakeProvider, FAKE_API_KEY, FAKE_MODELS } = await import("./testUtils/fakeProvider.js");
 
 const fake = await startFakeProvider();
@@ -574,6 +575,106 @@ test("an invalid API key stops the run instead of trying every other model", asy
   assertNoProviderLeak(run.raw);
 });
 
+test("an auth failure on one provider config falls through to a candidate on another config", async () => {
+  fake.state.reset();
+  fake.state.set({ chatResponder: answerResponder() });
+  const { cookie } = await signupUser();
+  const bad = await saveProvider(cookie, { id: "combo-bad", name: "Bad Provider", key: "sk-wrong-key", models: [FAKE_MODELS[0]] });
+  const good = await saveProvider(cookie, { id: "combo-good", name: "Good Provider", models: [FAKE_MODELS[1]] });
+  const { catalog } = await comboState(cookie);
+  const selected = [
+    ...modelsFor(catalog, bad.configId, [FAKE_MODELS[0]]),
+    ...modelsFor(catalog, good.configId, [FAKE_MODELS[1]])
+  ];
+  await selectModels(cookie, selected);
+  clearRequestLog();
+
+  const run = await runCombo(cookie);
+  assert.deepEqual(requestedModels(), [FAKE_MODELS[0], FAKE_MODELS[1]], "the good config is tried after the bad config is rejected");
+  assert.match(deltaText(run.events), new RegExp(`ANSWER:${FAKE_MODELS[1]}`));
+  assertNoProviderLeak(run.raw);
+});
+
+test("when every candidate fails, the error names each model and why", async () => {
+  const { cookie } = await comboUser({ models: [FAKE_MODELS[0], FAKE_MODELS[1]] });
+  fake.state.set({
+    modelFailures: {
+      [FAKE_MODELS[0]]: { status: 429, message: "Rate limit reached." },
+      [FAKE_MODELS[1]]: { status: 503, message: "Temporarily overloaded." }
+    }
+  });
+  clearRequestLog();
+
+  const run = await runCombo(cookie);
+  const error = errorEvent(run.events);
+  assert.ok(error, run.raw);
+  assert.equal(error.code, "all_models_failed");
+  assert.match(error.message, /fake-model-mini/);
+  assert.match(error.message, /fake-model-pro/);
+  assert.match(error.message, /429/);
+  assert.match(error.message, /503/);
+  assert.equal(doneEvent(run.events), null);
+  assertNoProviderLeak(run.raw);
+});
+
+test("HTTP 200 with empty content is an empty_response carrying sanitized shape diagnostics", async () => {
+  const { chatCompletion } = await import("./providerClient.js");
+  fake.state.reset();
+  fake.state.set({ chatResponder: () => ({ content: "" }) });
+  await assert.rejects(
+    () => chatCompletion({
+      baseUrl: fake.baseUrl,
+      apiKey: FAKE_API_KEY,
+      providerType: "openai_compatible",
+      model: FAKE_MODELS[0],
+      messages: [{ role: "user", content: "hii" }]
+    }),
+    error => {
+      assert.equal(error.code, "empty_response");
+      assert.equal(error.status, 200);
+      assert.equal(error.responseShape?.finishReason, "stop");
+      assert.equal(error.responseShape?.choiceCount, 1);
+      assert.equal(error.responseShape?.toolCallCount, 0);
+      return true;
+    }
+  );
+});
+
+test("HTTP 200 with tool_calls only is a valid tool-call response, not empty", async () => {
+  const { chatCompletion } = await import("./providerClient.js");
+  fake.state.reset();
+  fake.state.set({
+    chatResponder: () => ({
+      toolCalls: [{ id: "call_1", name: "write_file", arguments: '{"path":"a.txt","content":"x"}' }]
+    })
+  });
+  const result = await chatCompletion({
+    baseUrl: fake.baseUrl,
+    apiKey: FAKE_API_KEY,
+    providerType: "openai_compatible",
+    model: FAKE_MODELS[0],
+    messages: [{ role: "user", content: "Write a.txt" }],
+    tools: [{ type: "function", function: { name: "write_file", parameters: { type: "object", properties: {} } } }]
+  });
+  assert.equal(result.toolCalls.length, 1);
+  assert.equal(result.toolCalls[0].function.name, "write_file");
+});
+
+test("a provider HTTP 404 for one model falls through to the next candidate", async () => {
+  const { cookie } = await comboUser({ models: [FAKE_MODELS[0], FAKE_MODELS[1]] });
+  fake.state.set({
+    modelFailures: {
+      [FAKE_MODELS[0]]: { status: 404, payload: { error: { message: "The model does not exist.", code: "model_not_found" } } }
+    }
+  });
+  clearRequestLog();
+
+  const run = await runCombo(cookie);
+  assert.deepEqual(requestedModels(), [FAKE_MODELS[0], FAKE_MODELS[1]]);
+  assert.match(deltaText(run.events), new RegExp(`ANSWER:${FAKE_MODELS[1]}`));
+  assertNoProviderLeak(run.raw);
+});
+
 test("authorization, unknown model and context overflow are terminal, not failover", async () => {
   const cases = [
     { status: 403, message: "Access denied for this key.", reason: /denied access/i, terminal: true },
@@ -823,20 +924,48 @@ test("concurrent independent tasks stay isolated from each other", async () => {
   assert.deepEqual(own.body.conversation.messages.map(message => message.content), ["Alpha task question.", `ANSWER:${FAKE_MODELS[0]}`]);
 });
 
-test("maxWorkingModels bounds the attempt list and defers the rest honestly", async () => {
+test("combo brain classifies requests and ranks by verified capability metadata", async () => {
+  assert.equal(classifyComboRequest("hii").coding, false);
+  assert.equal(classifyComboRequest("Write a Python function and fix this bug:\n```py\nx(\n```").coding, true);
+  assert.equal(classifyComboRequest("Explain why the sky is blue, step by step").reasoning, true);
+  assert.equal(classifyComboRequest("Generate a photorealistic red sports car").imageGeneration, true);
+  assert.equal(classifyComboRequest("Generate a Car Look like a Real one!").imageGeneration, true);
+  assert.equal(classifyComboRequest("anything", { hasTools: true }).computerUse, true);
+  assert.equal(classifyComboRequest("describe this picture", { hasImages: true }).imageUnderstanding, true);
+
+  const cf = { key: "cf", providerType: "cloudflare_workers_ai", vision: false, kind: "saved" };
+  const nativeTools = { key: "native", providerType: "openai_compatible", vision: false, kind: "saved", capabilities: { tools: true } };
+  const noTools = { key: "notools", providerType: "openai_compatible", vision: false, kind: "saved", capabilities: { tools: false } };
+  const coder = { key: "coder", providerType: "openai_compatible", vision: false, kind: "saved", capabilities: { coding: true, tools: true }, contextLength: 131072 };
+  const visionModel = { key: "vision", providerType: "openai_compatible", vision: true, kind: "saved" };
+  const dead = { key: "dead", providerType: "openai_compatible", vision: true, kind: "saved", available: false, capabilities: { tools: true, coding: true } };
+
+  const forTools = rankComboDescriptors([cf, noTools, nativeTools], classifyComboRequest("open the app and click it", { hasTools: true }));
+  assert.deepEqual(forTools.map(d => d.key), ["native", "cf", "notools"]);
+
+  const forCoding = rankComboDescriptors([cf, nativeTools, coder], classifyComboRequest("debug this python code"));
+  assert.equal(forCoding[0].key, "coder");
+
+  const forVision = rankComboDescriptors([nativeTools, visionModel, dead], classifyComboRequest("what is in this image", { hasImages: true }));
+  assert.equal(forVision[0].key, "vision");
+  assert.equal(forVision.at(-1).key, "dead", "unavailable models rank last regardless of declared capabilities");
+
+  const plain = [{ key: "a" }, { key: "b" }, { key: "c" }];
+  assert.deepEqual(rankComboDescriptors(plain, classifyComboRequest("hii")).map(d => d.key), ["a", "b", "c"]);
+});
+
+test("every eligible model is in the fallback chain (no artificial working-pool cap)", async () => {
   const { cookie } = await comboUser({ settings: { maxWorkingModels: 2 } });
   clearRequestLog();
 
   const run = await runCombo(cookie);
   const done = doneEvent(run.events);
   assert.ok(done, run.raw);
-  assert.equal(done.attemptLimit, 2);
+  assert.equal(done.attemptLimit, 3, "the attempt list covers every eligible configured model");
   assert.equal(done.selectedCount, 3);
-  assert.equal(done.deferredCount, 1);
-  assert.equal(done.deferred.length, 1);
-  assert.equal(done.deferred[0].model, FAKE_MODELS[2]);
-  assert.equal(done.deferred[0].status, "waiting", "a deferred model is not a broken model");
-  assert.deepEqual(requestedModels(), [FAKE_MODELS[0]]);
+  assert.equal(done.deferredCount, 0);
+  assert.equal(done.deferred.length, 0);
+  assert.deepEqual(requestedModels(), [FAKE_MODELS[0]], "the first model still answers first and alone");
   assertOneAtATime();
 });
 
@@ -1687,15 +1816,122 @@ test("a thousand models can be selected and saved", async () => {
   const restored = await comboState(cookie);
   assert.equal(restored.config.selected.length, 1000);
 
-  // A model that is not in the catalogue is still refused, because it is not
-  // there to run - not because of how many models were chosen.
+  // A model that is not in the catalogue is dropped on save rather than
+  // poisoning the whole selection: stale references (for example to a
+  // deleted provider configuration) must never block later saves.
   const unknown = await api("/api/combo", {
     method: "PUT",
     cookie,
     body: { selected: [...selected, { ...selected[0], model: "not-in-the-catalogue" }] }
   });
-  assert.equal(unknown.status, 400, unknown.text);
-  assert.match(unknown.body.message, /no longer available/);
+  assert.equal(unknown.status, 200, unknown.text);
+  assert.equal(unknown.body.config.selected.length, 1000, "the stale entry was dropped and every valid model kept");
+});
+
+test("95 selected models survive save and reload, stale entries cannot poison the save, and failover advances past model 10", async () => {
+  fake.state.reset();
+  const models = Array.from({ length: 95 }, (_, index) => `bulk95-model-${index}`);
+  fake.state.set({
+    chatResponder: (body, model) => `ANSWER:${model}`,
+    extraModels: models.map(id => ({
+      id,
+      name: id,
+      owned_by: "fake",
+      pricing: { prompt: "0", completion: "0", request: "0" }
+    }))
+  });
+  const { cookie } = await signupUser();
+  await saveProvider(cookie, { id: "bulk95", name: "Bulk95", models });
+
+  const { catalog } = await comboState(cookie);
+  const selected = modelsFor(catalog, "bulk95", models);
+  assert.equal(selected.length, 95);
+
+  // One stale descriptor (its provider configuration was deleted and replaced)
+  // plus a duplicate of a valid entry: neither may poison or corrupt the save.
+  const stale = {
+    ...selected[0],
+    key: "saved:deleted-config:gone-model",
+    configId: "deleted-config",
+    model: "gone-model",
+    label: "gone-model"
+  };
+  const saved = await api("/api/combo", {
+    method: "PUT",
+    cookie,
+    body: { selected: [stale, ...selected, selected[0]], settings: { maxWorkingModels: 20, retries: 0 } }
+  });
+  assert.equal(saved.status, 200, saved.text);
+  assert.equal(saved.body.config.selected.length, 95, "every valid model was saved");
+  assert.deepEqual(saved.body.config.selected.map(entry => entry.key), selected.map(entry => entry.key), "order preserved, stale dropped, duplicate ignored");
+  assert.equal(new Set(saved.body.config.selected.map(entry => entry.key)).size, 95);
+
+  const restored = await comboState(cookie);
+  assert.equal(restored.config.selected.length, 95, "the selection survives a reload");
+  assert.deepEqual(restored.config.selected.map(entry => entry.key), selected.map(entry => entry.key));
+
+  // Failover is sequential and may advance beyond the tenth configured model;
+  // the attempt list covers every eligible configured model.
+  fake.state.set({
+    modelFailures: Object.fromEntries(models.slice(0, 12).map(model => [model, { status: 429, message: "Rate limit reached." }]))
+  });
+  clearRequestLog();
+  const run = await runCombo(cookie);
+  assert.equal(run.status, 200, run.raw);
+  const done = doneEvent(run.events);
+  assert.ok(done, run.raw);
+  assert.equal(done.selectedCount, 95);
+  assert.equal(done.attemptLimit, 95, "every eligible configured model is in the sequential fallback chain (no artificial working-pool cap)");
+  assert.equal(done.attemptedCount, 13, "failover advanced past model 10 to the thirteenth");
+  assert.equal(done.finalModel.model, models[12]);
+  assert.deepEqual(requestedModels(), models.slice(0, 13), "attempts stayed sequential and in configured order");
+  assertOneAtATime();
+});
+
+test("an exhausted provider quota bucket fails over to the next configured provider", async () => {
+  const previousQuota = process.env.AI_DAILY_QUOTA;
+  process.env.AI_DAILY_QUOTA = "2";
+  try {
+    fake.state.reset();
+    const { cookie, email } = await signupUser();
+    const user = await User.findOne({ email }).lean();
+    await saveProvider(cookie, { id: "quota-a", name: "Quota A" });
+    await saveProvider(cookie, { id: "quota-b", name: "Quota B" });
+    const configs = await ProviderConfig.find({ userId: user._id }).lean();
+    const cfgA = configs.find(config => config.providerId === "quota-a");
+    const cfgB = configs.find(config => config.providerId === "quota-b");
+    assert.ok(cfgA && cfgB, "both providers saved");
+    await consumeDailyQuota(user._id, cfgA.configId);
+    await consumeDailyQuota(user._id, cfgA.configId);
+    await assert.rejects(
+      consumeDailyQuota(user._id, cfgA.configId),
+      error => error?.code === "quota_exceeded",
+      "bucket A is exhausted at the daily limit"
+    );
+
+    const { catalog } = await comboState(cookie);
+    const aEntry = catalog.models.find(model => model.configId === cfgA.configId);
+    const bEntry = catalog.models.find(model => model.configId === cfgB.configId);
+    assert.ok(aEntry && bEntry, "both providers appear in the combo catalogue");
+    const saved = await api("/api/combo", {
+      method: "PUT",
+      cookie,
+      body: { selected: [aEntry, bEntry], settings: { retries: 0 } }
+    });
+    assert.equal(saved.status, 200, saved.text);
+
+    clearRequestLog();
+    const run = await runCombo(cookie);
+    assert.equal(run.status, 200, run.raw);
+    const done = doneEvent(run.events);
+    assert.ok(done, run.raw);
+    assert.equal(done.finalModel.model, bEntry.model, "the quota-exhausted provider was skipped for the next eligible model");
+    assert.deepEqual(requestedModels(), [bEntry.model], "the exhausted provider was never called");
+    assertOneAtATime();
+  } finally {
+    if (previousQuota === undefined) delete process.env.AI_DAILY_QUOTA;
+    else process.env.AI_DAILY_QUOTA = previousQuota;
+  }
 });
 
 test("the selection has no model count to reach", async () => {

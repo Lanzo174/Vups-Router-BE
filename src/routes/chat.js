@@ -2,7 +2,7 @@ import { Router } from "express";
 import mongoose from "mongoose";
 import connectToDatabase, { isDatabaseFailure } from "../db.js";
 import ProviderConfig from "../providerConfig.js";
-import Conversation from "../conversation.js";
+import Conversation, { sanitizeMessageImages } from "../conversation.js";
 import Artifact from "../artifact.js";
 import {
   ArtifactError,
@@ -34,6 +34,18 @@ import { attachmentMetadata, validateImages } from "../chatImages.js";
 import { resolveTerminalEvent, writeSseEvent } from "../chatTerminal.js";
 import { registerChatTurn, requestChatTurnStop } from "../chatTurns.js";
 import { runPluginToolLoop } from "../plugins/toolChat.js";
+import { classifyIntentForTurn, isGreetingOnlyRequest, toolsEligibleForIntent } from "../agent/intentGate.js";
+
+// A greeting-only turn answers the greeting itself. Sending the whole
+// conversation history upstream invites the model to continue an old task
+// (an essay, a file operation) instead of greeting back, so the payload for
+// such a turn is exactly the current user message.
+function greetingTrimmedMessages(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const last = list[list.length - 1];
+  if (last?.role !== "user") return list;
+  return isGreetingOnlyRequest(last.content) ? [last] : list;
+}
 import {
   CONTINUE_TASK_NUDGE,
   DESKTOP_TOOLS,
@@ -41,7 +53,7 @@ import {
   LOCAL_ACTION_NUDGE,
   announcesUnfulfilledLocalAction,
   asksPermissionToContinue,
-  isDesktopToolName,
+  isOfferedToolName,
   lastUserMessageText,
   normalizeDesktopToolCalls
 } from "../desktopTools.js";
@@ -269,7 +281,7 @@ function validateDesktopMessages(value) {
       let oversizedCall = false;
       const normalizedCalls = toolCalls.map((call, index) => {
         const name = typeof call?.function?.name === "string" ? call.function.name : "";
-        if (!isDesktopToolName(name)) {
+        if (!isOfferedToolName(name)) {
           unknownTool = true;
           return null;
         }
@@ -706,6 +718,7 @@ function storedMessage(message, prior = null) {
   if (prior?.errorCode) entry.errorCode = prior.errorCode;
   if (prior?.feedback) entry.feedback = prior.feedback;
   if (Array.isArray(prior?.progress) && prior.progress.length > 0) entry.progress = prior.progress;
+  if (Array.isArray(prior?.images) && prior.images.length > 0) entry.images = prior.images;
   return entry;
 }
 
@@ -732,6 +745,10 @@ export async function persistConversation(userId, conversationId, messages, assi
     }
     if (Array.isArray(assistant.progress) && assistant.progress.length > 0) {
       assistantEntry.progress = assistant.progress;
+    }
+    if (Array.isArray(assistant.images) && assistant.images.length > 0) {
+      const clean = sanitizeMessageImages(assistant.images);
+      if (!clean.error && clean.images?.length) assistantEntry.images = clean.images;
     }
   }
   if (assistantEntry && assistant.replyToMessageId) {
@@ -932,7 +949,8 @@ export async function persistGeneratedTurn({
   requestId,
   progress,
   replyToMessageId,
-  placeAtTail = false
+  placeAtTail = false,
+  images
 }) {
   const status = generatedArtifactStatus(finishReason, failure);
   const targetConversationId = conversationId && mongoose.isValidObjectId(conversationId)
@@ -962,7 +980,7 @@ export async function persistGeneratedTurn({
     String(targetConversationId),
     messages,
     summary,
-    { messageId, artifacts, status: turnStatus, errorCode: failure?.code, progress, replyToMessageId, placeAtTail }
+    { messageId, artifacts, status: turnStatus, errorCode: failure?.code, progress, replyToMessageId, placeAtTail, images }
   );
   return { conversation, artifact: saved.artifact, artifactError: saved.error, summary };
 }
@@ -1823,7 +1841,7 @@ router.post("/vups-v3-galax", requireAuth, vupsGalaxRateLimiter, async (req, res
     }
     res.on("close", () => releaseSlot(req.userId));
     try {
-      await consumeDailyQuota(req.userId);
+      await consumeDailyQuota(req.userId, "vups");
     } catch (error) {
       if (error instanceof UsageError) return res.status(429).json({ message: error.message, code: error.code });
       throw error;
@@ -1843,7 +1861,7 @@ router.post("/vups-v3-galax", requireAuth, vupsGalaxRateLimiter, async (req, res
     }
     const upstreamMessages = [
       { role: "system", content: buildVupsSystemPrompt(mode) },
-      ...validated.messages,
+      ...greetingTrimmedMessages(validated.messages),
       ...(continuationState ? [{ role: "user", content: continuationState.plan.prompt }] : [])
     ];
     const execution = vupsExecutionConfiguration();
@@ -2574,7 +2592,7 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
 
       if (!run.quotaConsumed) {
         try {
-          await consumeDailyQuota(req.userId);
+          await consumeDailyQuota(req.userId, provider?.configId || provider?.providerId || "account");
           run.quotaConsumed = true;
         } catch (error) {
           if (error instanceof UsageError) return res.status(429).json({ message: error.message, code: error.code });
@@ -2585,10 +2603,23 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
       const systemPrompt = body.vups === true
         ? `${buildVupsSystemPrompt(mode)}${DESKTOP_TOOL_PROMPT}`
         : `${CHAT_MODES.get(mode)}${DESKTOP_TOOL_PROMPT}`;
-      const upstreamMessages = [
+      let upstreamMessages = [
         { role: "system", content: systemPrompt },
         ...validated.messages
       ];
+      // Intent gate (defense in depth behind the client's own gate): a
+      // greeting or knowledge question is answered in chat with no tools
+      // offered at all, and an inspect-only question keeps execution tools
+      // out of the registry. Tool availability never implies eligibility.
+      const lastUserText = [...validated.messages].reverse()
+        .find(message => message?.role === "user")?.content || "";
+      const turnIntent = classifyIntentForTurn(lastUserText, validated.messages);
+      if (isGreetingOnlyRequest(lastUserText) && validated.messages.at(-1)?.role === "user") {
+        upstreamMessages = [upstreamMessages[0], validated.messages.at(-1)];
+      }
+      const offeredDesktopTools = turnIntent === "none"
+        ? null
+        : DESKTOP_TOOLS.filter(tool => toolsEligibleForIntent(turnIntent, tool?.function?.name || ""));
 
       // The tool loop's follow-up call is the one that carries the real files
       // back to the user, and it is also the call most likely to meet a
@@ -2612,8 +2643,8 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
               temperature,
               maxTokens: provider.maxTokens,
               reasoning: provider.reasoning,
-              tools: DESKTOP_TOOLS,
-              toolChoice: "auto",
+              tools: offeredDesktopTools,
+              toolChoice: offeredDesktopTools ? "auto" : null,
               // A brand new chat has no conversation id yet, and Qoder resumes
               // its paused session per conversation, so the run id stands in
               // until the chat document exists.
@@ -2743,7 +2774,7 @@ router.post("/desktop-tools", requireAuth, chatRateLimiter, async (req, res, nex
         }
       }
 
-      const toolCalls = normalizeDesktopToolCalls(result.toolCalls);
+      const toolCalls = turnIntent === "none" ? [] : normalizeDesktopToolCalls(result.toolCalls);
       if (toolCalls.length > 0) {
         run.steps += 1;
         // These calls are the run's open work. The next round pairs them with
@@ -3048,7 +3079,7 @@ async function runChatTurn(req, res, next) {
     // second request while the first one is still spending the account's quota.
     res.locals.chatSlotHeld = true;
     try {
-      await consumeDailyQuota(req.userId);
+      await consumeDailyQuota(req.userId, provider?.configId || provider?.providerId || "account");
     } catch (error) {
       if (error instanceof UsageError) return res.status(429).json({ message: error.message, code: error.code });
       throw error;
@@ -3068,7 +3099,7 @@ async function runChatTurn(req, res, next) {
     }
     const upstreamMessages = [
       { role: "system", content: CHAT_MODES.get(mode) },
-      ...validated.messages,
+      ...greetingTrimmedMessages(validated.messages),
       ...(continuationState ? [{ role: "user", content: continuationState.plan.prompt }] : [])
     ];
 
@@ -3124,7 +3155,14 @@ async function runChatTurn(req, res, next) {
         ? AbortSignal.any([halted.signal, AbortSignal.timeout(CHAT_TOTAL_TIMEOUT_MS)])
         : halted.signal;
       try {
-        pluginRun = await runPluginToolLoop({
+        // Intent gate: plugin tools are offered only when the request asks
+        // for action. Greetings and questions take the plain completion below.
+        const inlineIntent = classifyIntentForTurn(
+          [...validated.messages].reverse().find(message => message?.role === "user")?.content || "",
+          validated.messages
+        );
+        pluginRun = inlineIntent === "action"
+          ? await runPluginToolLoop({
           userId: req.userId,
           provider,
           model,
@@ -3135,7 +3173,8 @@ async function runChatTurn(req, res, next) {
           signal: turnSignal,
           requestId: req.requestId,
           conversationId: prospectiveId
-        });
+        })
+          : null;
       } catch (error) {
         if (halted.signal.aborted) {
           await recordStoppedTurn();
@@ -3259,18 +3298,24 @@ async function runChatTurn(req, res, next) {
 
     let toolRun = null;
     try {
-      toolRun = await runPluginToolLoop({
-        userId: req.userId,
-        provider,
-        model,
-        messages: upstreamMessages,
-        temperature,
-        maxTokens: provider.maxTokens,
-        reasoning: provider.reasoning,
-        signal: controller.signal,
-        requestId: req.requestId,
-        conversationId: prospectiveId
-      });
+      const streamIntent = classifyIntentForTurn(
+        [...validated.messages].reverse().find(message => message?.role === "user")?.content || "",
+        validated.messages
+      );
+      toolRun = streamIntent === "action"
+        ? await runPluginToolLoop({
+          userId: req.userId,
+          provider,
+          model,
+          messages: upstreamMessages,
+          temperature,
+          maxTokens: provider.maxTokens,
+          reasoning: provider.reasoning,
+          signal: controller.signal,
+          requestId: req.requestId,
+          conversationId: prospectiveId
+        })
+        : null;
     } catch (error) {
       if (controller.signal.aborted) {
         await recordUnansweredTurn(req.userId, prospectiveId, validated.messages, assistantMessageId, { code: "client_aborted" });

@@ -194,3 +194,13 @@ export function vupsProviderForChat({ images = false } = {}) {
     vision: requestVision
   };
 }
+
+// Presence-only probe for the health surface: a boolean, never the endpoint or key.
+export function vupsChatConfigured() {
+  try {
+    vupsProviderForChat();
+    return true;
+  } catch {
+    return false;
+  }
+}

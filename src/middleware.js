@@ -209,9 +209,30 @@ export const imageGenerationRateLimiter = rateLimit({
   message: { message: "Too many image generation requests. Please wait a minute and try again." }
 });
 
-export const settingsRateLimiter = rateLimit(
+// Settings reads and writes get separate buckets. The chat/combo surfaces
+// read providers+models on mount (and the unfocused models listing refreshes
+// the active provider's catalogue), so one shared 60/15min bucket throttled
+// normal navigation into a "Combo could not load" outage. Reads stay
+// generous; mutations keep the strict limit.
+export const settingsReadRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: Number(process.env.SETTINGS_READ_RATE_LIMIT_MAX || 600),
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: req => `${req.userId || "anonymous"}:${ipKeyGenerator(req.ip)}`,
+  message: { message: "Too many settings requests. Please wait and try again." }
+});
+
+export const settingsWriteRateLimiter = rateLimit(
   rateLimitOptions(60, "Too many settings requests. Please wait and try again.")
 );
+
+export function settingsRateLimiter(req, res, next) {
+  const limiter = req.method === "GET" || req.method === "HEAD"
+    ? settingsReadRateLimiter
+    : settingsWriteRateLimiter;
+  return limiter(req, res, next);
+}
 
 export const forgotPasswordRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
